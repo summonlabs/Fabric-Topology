@@ -47,6 +47,12 @@ namespace {
 #endif
 }
 
+/// A message is the whole payload. Bytes behind it mean that the peer meant something else.
+template <class Message>
+[[nodiscard]] bool decode_whole(RecordReader& reader, Message& message) {
+    return decode_message(reader, message) && (reader.at_end() || reader.fail("message.trailing_bytes"));
+}
+
 }  // namespace
 
 WorkerBootId make_worker_boot_id(std::string_view label) {
@@ -75,7 +81,7 @@ bool PublisherClient::send_frame(MessageType type, std::string_view payload, std
     return transport_.send(type, 0, payload, error);
 }
 
-ReceiveOutcome PublisherClient::await(MessageType expected, ReceivedFrame& frame, std::string& error) {
+ReceiveOutcome PublisherClient::await_frame(MessageType expected, ReceivedFrame& frame, std::string& error) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(options_.response_deadline_ms);
     for (;;) {
@@ -115,6 +121,17 @@ ReceiveOutcome PublisherClient::await(MessageType expected, ReceivedFrame& frame
     }
 }
 
+ReceiveOutcome PublisherClient::await(MessageType expected, ReceivedFrame& frame, std::string& error) {
+    const ReceiveOutcome outcome = await_frame(expected, frame, error);
+    if (outcome != ReceiveOutcome::Frame) {
+        // The answer may still be on its way. It must not be taken for the answer to the next
+        // request, so the connection ends here.
+        registered_ = false;
+        transport_.close();
+    }
+    return outcome;
+}
+
 Status PublisherClient::connect_and_register(WelcomeMessage& welcome) {
     std::string error;
     if (!transport_.connect_to(options_.host, options_.port, error)) {
@@ -150,7 +167,7 @@ Status PublisherClient::connect_and_register(WelcomeMessage& welcome) {
         return status;
     }
     RecordReader reader(frame.payload, options_.limits);
-    if (!decode_message(reader, welcome)) {
+    if (!decode_whole(reader, welcome)) {
         Status status = make_status(Outcome::ProtocolViolation, "publisher.welcome_malformed");
         status.with("detail", reader.error());
         return status;
@@ -199,7 +216,7 @@ Status PublisherClient::publish(const Publication& publication, PublishResultMes
         return status;
     }
     RecordReader reader(frame.payload, options_.limits);
-    if (!decode_message(reader, result)) {
+    if (!decode_whole(reader, result)) {
         Status status = make_status(Outcome::ProtocolViolation, "publisher.publish_result_malformed");
         status.with("detail", reader.error());
         return status;
@@ -231,7 +248,7 @@ Status PublisherClient::heartbeat(HeartbeatMessage& acknowledgement) {
         return status;
     }
     RecordReader reader(frame.payload, options_.limits);
-    if (!decode_message(reader, acknowledgement)) {
+    if (!decode_whole(reader, acknowledgement)) {
         return make_status(Outcome::ProtocolViolation, "publisher.heartbeat_malformed");
     }
     return make_status(Outcome::Committed, "publisher.heartbeat_ok");
@@ -257,7 +274,7 @@ Status PublisherClient::query(const std::string& query, const std::string& argum
         return status;
     }
     RecordReader reader(frame.payload, options_.limits);
-    if (!decode_message(reader, result)) {
+    if (!decode_whole(reader, result)) {
         return make_status(Outcome::ProtocolViolation, "publisher.query_result_malformed");
     }
     return result.status;

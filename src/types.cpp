@@ -142,14 +142,6 @@ constexpr std::uint32_t bit(NodeClass value) noexcept {
     return 1U << static_cast<std::uint32_t>(value);
 }
 
-constexpr std::uint32_t mask_of(std::initializer_list<NodeClass> classes) noexcept {
-    std::uint32_t result = 0;
-    for (NodeClass value : classes) {
-        result |= bit(value);
-    }
-    return result;
-}
-
 constexpr std::uint32_t kPortish =
     bit(NodeClass::PhysicalPort) | bit(NodeClass::LogicalPort) | bit(NodeClass::FabricEndpoint) |
     bit(NodeClass::LogicalEndpoint);

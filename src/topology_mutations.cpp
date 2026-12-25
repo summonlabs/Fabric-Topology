@@ -34,13 +34,13 @@ namespace {
         return make_status(Outcome::ResourceLimit, "generation.exhausted");
     }
     impl.graph.generation = impl.graph.generation.next();
-    ++impl.generation_advances;
-    const Status persisted = impl.persist_locked();
+    const Status persisted = impl.persist_change_locked();
     if (persisted.outcome() != Outcome::Ok) {
         txn.rollback();
         return persisted;
     }
     txn.commit();
+    ++impl.generation_advances;
     return make_status(Outcome::Ok, "mutation.ok");
 }
 
@@ -61,6 +61,11 @@ namespace {
            edge.to_entity_generation == to.entity_generation;
 }
 
+
+}  // namespace
+
+namespace internal {
+
 void finish_diff(MutationResult& result, std::vector<DiffEntry> entries) {
     std::sort(entries.begin(), entries.end(), [](const DiffEntry& a, const DiffEntry& b) {
         const auto left = static_cast<std::uint8_t>(a.kind);
@@ -76,7 +81,39 @@ void finish_diff(MutationResult& result, std::vector<DiffEntry> entries) {
     result.diff.digest = sha256_hex(result.diff.render());
 }
 
-}  // namespace
+void release_missing_support(GraphState& graph, StateTxn* txn, std::vector<DiffEntry>& diff) {
+    std::vector<TopologyEdgeId> affected;
+    for (const auto& entry : graph.edges) {
+        if (entry.second.supported_by.has_value() &&
+            graph.find_edge(*entry.second.supported_by) == nullptr) {
+            affected.push_back(entry.first);
+        }
+    }
+    std::sort(affected.begin(), affected.end());
+    for (const TopologyEdgeId& edge_id : affected) {
+        TopologyEdge edge = *graph.find_edge(edge_id);
+        if (txn != nullptr) {
+            txn->note_edge_updated(edge);
+        }
+        const std::string before = render_edge(edge);
+        const LifecycleState previous = edge.lifecycle;
+        edge.supported_by.reset();
+        if (edge.lifecycle == LifecycleState::Current) {
+            edge.lifecycle = LifecycleState::RevalidationRequired;
+        }
+        if (edge.generation.can_advance()) {
+            edge.generation = edge.generation.next();
+        }
+        graph.update_edge(edge);
+        diff.push_back(previous != edge.lifecycle
+                           ? make_diff(DiffKind::CurrentnessChanged, edge_id.to_string(), edge,
+                                       to_string(previous), to_string(edge.lifecycle))
+                           : make_diff(DiffKind::RelationshipChanged, edge_id.to_string(), edge, before,
+                                       render_edge(edge)));
+    }
+}
+
+}  // namespace internal
 
 // ---------------------------------------------------------------------------
 // MutationResult
@@ -118,6 +155,12 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
         result.status = make_status(Outcome::MalformedRequest, "relationship.endpoint_missing");
         return result;
     }
+    if ((request.edge_id.has_value() && !internal::identifier_usable(*request.edge_id)) ||
+        (!request.relationship_id.empty() && !internal::identifier_usable(request.relationship_id)) ||
+        (request.attachment.has_value() && !internal::identifier_usable(*request.attachment))) {
+        result.status = make_status(Outcome::MalformedRequest, "relationship.identifier_invalid");
+        return result;
+    }
     const Status metadata_status = Metadata::validate(request.metadata.items(), impl_->limits);
     if (metadata_status.outcome() != Outcome::Ok) {
         result.status = metadata_status;
@@ -126,6 +169,15 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
 
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "add_relationship|" + std::string(to_string(request.relation)) + "|" +
+                                        request.from.value() + "|" + request.to.value() + "|" +
+                                        request.evidence_generation.to_string() + "|" + request.metadata.render();
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     if (impl_->graph.find_node(request.from) == nullptr ||
         impl_->graph.find_node(request.to) == nullptr) {
@@ -202,9 +254,15 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
 
     const EdgeKey key = make_edge_key(request.relation, from, to, resolution.domain);
     internal::RelationshipCandidate candidate;
-    candidate.relationship_id = request.relationship_id.empty()
-                                    ? RelationshipId::from_trusted(internal::derive_relationship_id(key))
-                                    : request.relationship_id;
+    // A request that names no relationship identity keeps the one the relationship has.
+    const TopologyEdgeId* known = impl_->graph.find_edge_by_key(key);
+    if (!request.relationship_id.empty()) {
+        candidate.relationship_id = request.relationship_id;
+    } else if (known != nullptr) {
+        candidate.relationship_id = impl_->graph.find_edge(*known)->relationship_id;
+    } else {
+        candidate.relationship_id = RelationshipId::from_trusted(internal::derive_relationship_id(key));
+    }
     candidate.relation = request.relation;
     candidate.from = from;
     candidate.to = to;
@@ -280,7 +338,8 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
             result.generation = impl_->graph.generation;
             return result;
         }
-        const bool unchanged = existing.layer == candidate.layer &&
+        const bool unchanged = existing.relationship_id == candidate.relationship_id &&
+                               existing.layer == candidate.layer &&
                                existing.evidence_generation == candidate.evidence_generation &&
                                existing.lifecycle == LifecycleState::Current &&
                                existing.metadata.items() == candidate.metadata.items() &&
@@ -298,7 +357,7 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
     }
 
     const internal::RelationshipValidation validation =
-        internal::validate_relationship_candidate(impl_->graph, candidate, is_new);
+        internal::validate_relationship_candidate(impl_->graph, impl_->directory.get(), candidate, is_new);
     if (!validation.ok) {
         ++publisher->rejected_mutations;
         impl_->note_rejected();
@@ -325,6 +384,14 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
         edge.from_entity_generation = from_node->entity_generation;
         edge.to_entity_generation = to_node->entity_generation;
         edge.last_validated_generation = impl_->graph.generation;
+        // The relationship is current because this incarnation says so now. When it dies, the
+        // relationship has to be found under its boot.
+        edge.provenance.publisher = authority.publisher;
+        edge.provenance.worker_boot = authority.worker_boot;
+        edge.provenance.coordinator_epoch = authority.coordinator_epoch;
+        edge.provenance.source = candidate.source;
+        edge.provenance.evidence_type = candidate.evidence_type;
+        edge.provenance.publication = authority.publication;
         edge.provenance.evidence_generation = candidate.evidence_generation;
         edge.provenance.last_validated_generation = impl_->graph.generation;
         if (edge.generation.can_advance()) {
@@ -397,10 +464,11 @@ MutationResult TopologyEngine::add_relationship(const AuthorityContext& authorit
 
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, is_new ? "relationship.added" : "relationship.updated");
     result.edge = edge.id;
     result.generation = impl_->graph.generation;
-    finish_diff(result, std::move(diff));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -419,6 +487,14 @@ MutationResult apply_evidence_change(TopologyEngine::Impl& impl, const Authority
     MutationResult result;
     std::unique_lock authority_lock(impl.authority_mutex);
     std::unique_lock state_lock(impl.state_mutex);
+
+    const std::string attempt_content = "evidence|" + edge_id.value() + "|" + evidence.to_string() + "|" +
+                                        to_string(lifecycle) + (replace_metadata ? "|" + metadata.render() : std::string());
+    if (const std::optional<Status> replay = impl.replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.generation = impl.graph.generation;
+        return result;
+    }
 
     const TopologyEdge* found = impl.graph.find_edge(edge_id);
     if (found == nullptr) {
@@ -519,6 +595,15 @@ MutationResult apply_evidence_change(TopologyEngine::Impl& impl, const Authority
             result.generation = impl.graph.generation;
             return result;
         }
+        if (from_node->lifecycle != LifecycleState::Current || to_node->lifecycle != LifecycleState::Current) {
+            ++publisher->rejected_mutations;
+            impl.note_rejected();
+            Status status = make_status(Outcome::RevalidationRequired, "relationship.endpoint_not_current");
+            status.with("edge_id", edge_id.to_string());
+            result.status = status;
+            result.generation = impl.graph.generation;
+            return result;
+        }
         if (!endpoints_match(*found, *from_node, *to_node)) {
             ++publisher->rejected_mutations;
             impl.note_rejected();
@@ -576,6 +661,7 @@ MutationResult apply_evidence_change(TopologyEngine::Impl& impl, const Authority
 
     ++publisher->committed_mutations;
     impl.note_committed();
+    impl.remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "relationship.evidence_updated");
     result.edge = edge_id;
     result.generation = impl.graph.generation;
@@ -596,7 +682,7 @@ MutationResult apply_evidence_change(TopologyEngine::Impl& impl, const Authority
     if (!reason.empty()) {
         result.status.with("reason", std::string(reason));
     }
-    finish_diff(result, std::move(diff));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -652,6 +738,16 @@ MutationResult TopologyEngine::supersede_relationship(const AuthorityContext& au
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
 
+    const std::string attempt_content = "supersede|" + request.edge.value() + "|" +
+                                        (request.replacement.has_value() ? request.replacement->value()
+                                                                         : std::string());
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.edge = request.edge;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
+
     const TopologyEdge* found = impl_->graph.find_edge(request.edge);
     if (found == nullptr) {
         impl_->note_rejected();
@@ -685,6 +781,17 @@ MutationResult TopologyEngine::supersede_relationship(const AuthorityContext& au
         ++publisher->committed_mutations;
         result.status = make_status(Outcome::Idempotent, "relationship.already_superseded");
         result.edge = request.edge;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
+    if (found->lifecycle == LifecycleState::Superseded) {
+        ++publisher->rejected_mutations;
+        impl_->note_rejected();
+        Status status = make_status(Outcome::Superseded, "relationship.superseded_by_another");
+        if (found->superseded_by.has_value()) {
+            status.with("superseded_by", found->superseded_by->to_string());
+        }
+        result.status = status;
         result.generation = impl_->graph.generation;
         return result;
     }
@@ -726,6 +833,7 @@ MutationResult TopologyEngine::supersede_relationship(const AuthorityContext& au
 
     internal::StateTxn txn(impl_->graph);
     TopologyEdge edge = *found;
+    const LifecycleState previous = edge.lifecycle;
     txn.note_edge_updated(edge);
     edge.lifecycle = LifecycleState::Superseded;
     edge.superseded_by = request.replacement;
@@ -744,6 +852,7 @@ MutationResult TopologyEngine::supersede_relationship(const AuthorityContext& au
     }
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "relationship.superseded");
     if (!request.reason.empty()) {
         result.status.with("reason", request.reason);
@@ -752,8 +861,8 @@ MutationResult TopologyEngine::supersede_relationship(const AuthorityContext& au
     result.generation = impl_->graph.generation;
     std::vector<DiffEntry> diff;
     diff.push_back(make_diff(DiffKind::EdgeSuperseded, request.edge.to_string(), edge,
-                             to_string(found->lifecycle), to_string(edge.lifecycle)));
-    finish_diff(result, std::move(diff));
+                             to_string(previous), to_string(edge.lifecycle)));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -766,6 +875,14 @@ MutationResult TopologyEngine::retire_relationship(const AuthorityContext& autho
     }
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "retire|" + request.edge.value();
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.edge = request.edge;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     const TopologyEdge* found = impl_->graph.find_edge(request.edge);
     if (found == nullptr) {
@@ -824,6 +941,7 @@ MutationResult TopologyEngine::retire_relationship(const AuthorityContext& autho
     }
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "relationship.retired");
     if (!request.reason.empty()) {
         result.status.with("reason", request.reason);
@@ -833,7 +951,7 @@ MutationResult TopologyEngine::retire_relationship(const AuthorityContext& autho
     std::vector<DiffEntry> diff;
     diff.push_back(make_diff(DiffKind::CurrentnessChanged, request.edge.to_string(), edge,
                              to_string(previous), to_string(LifecycleState::Retired)));
-    finish_diff(result, std::move(diff));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -848,6 +966,11 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
         result.status = make_status(Outcome::MalformedRequest, "attachment.move_incomplete");
         return result;
     }
+    if (!internal::identifier_usable(request.attachment) ||
+        (request.new_edge_id.has_value() && !internal::identifier_usable(*request.new_edge_id))) {
+        result.status = make_status(Outcome::MalformedRequest, "attachment.identifier_invalid");
+        return result;
+    }
     const Status metadata_status = Metadata::validate(request.metadata.items(), impl_->limits);
     if (metadata_status.outcome() != Outcome::Ok) {
         result.status = metadata_status;
@@ -856,6 +979,14 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
 
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "move_attachment|" + request.attachment_edge.value() + "|" +
+                                        request.new_target.value() + "|" + request.attachment.value();
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     const TopologyEdge* found = impl_->graph.find_edge(request.attachment_edge);
     if (found == nullptr) {
@@ -947,6 +1078,14 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
         return result;
     }
 
+    if (request.new_target == found->to) {
+        impl_->note_idempotent();
+        ++publisher->committed_mutations;
+        result.status = make_status(Outcome::Idempotent, "attachment.already_at_target");
+        result.edge = found->id;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
     const EdgeKey new_key = make_edge_key(RelationClass::AttachedTo, found->from, request.new_target, domain);
     if (const TopologyEdgeId* clash = impl_->graph.find_edge_by_key(new_key); clash != nullptr) {
         if (*clash != found->id) {
@@ -973,12 +1112,13 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
     candidate.evidence_generation = request.evidence_generation;
     candidate.attachment = request.attachment;
     candidate.exclusive_attachment = true;
+    candidate.replaces = found->id;
     candidate.metadata = request.metadata;
     candidate.evidence_type = PublicationType::Real;
     candidate.source = DiscoverySource::OperatorDeclaration;
 
     internal::RelationshipValidation validation =
-        internal::validate_relationship_candidate(impl_->graph, candidate, true);
+        internal::validate_relationship_candidate(impl_->graph, impl_->directory.get(), candidate, true);
     if (!validation.ok) {
         ++publisher->rejected_mutations;
         impl_->note_rejected();
@@ -987,6 +1127,18 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
         return result;
     }
 
+    if (impl_->graph.find_edge(candidate.id) != nullptr ||
+        impl_->graph.find_edge_by_relationship(candidate.relationship_id) != nullptr) {
+        ++publisher->rejected_mutations;
+        impl_->note_rejected();
+        Status status = make_status(Outcome::DuplicateIdentity, "attachment.edge_id_reused");
+        status.with("edge_id", candidate.id.to_string());
+        result.status = status;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
+    const std::string before = render_edge(*found);
+    const std::string previous_target = found->to.to_string();
     internal::StateTxn txn(impl_->graph);
     std::vector<DiffEntry> diff;
 
@@ -1039,9 +1191,9 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
     }
 
     diff.push_back(make_diff(DiffKind::EdgeSuperseded, retired.id.to_string(), retired,
-                             render_edge(*found), render_edge(retired)));
+                             before, render_edge(retired)));
     diff.push_back(make_diff(DiffKind::AttachmentMoved, created.id.to_string(), created,
-                             found->to.to_string(), created.to.to_string()));
+                             previous_target, created.to.to_string()));
 
     const Status finalized = finalize_mutation(*impl_, txn);
     if (finalized.outcome() != Outcome::Ok) {
@@ -1054,13 +1206,14 @@ MutationResult TopologyEngine::move_attachment(const AuthorityContext& authority
 
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "attachment.moved");
     if (!request.reason.empty()) {
         result.status.with("reason", request.reason);
     }
     result.edge = created.id;
     result.generation = impl_->graph.generation;
-    finish_diff(result, std::move(diff));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -1082,6 +1235,16 @@ MutationResult TopologyEngine::replace_endpoint_generation(
 
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "replace_endpoint|" + request.node.value() + "|" +
+                                        request.new_entity_generation.to_string() + "|" +
+                                        (request.rebind_identity ? request.successor_entity_id : std::string());
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.node = request.node;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     const TopologyNode* found = impl_->graph.find_node(request.node);
     if (found == nullptr) {
@@ -1124,6 +1287,15 @@ MutationResult TopologyEngine::replace_endpoint_generation(
         return result;
     }
 
+    if (found->lifecycle == LifecycleState::Retired || found->lifecycle == LifecycleState::Superseded) {
+        ++publisher->rejected_mutations;
+        impl_->note_rejected();
+        Status status = make_status(Outcome::Retired, "endpoint.retired_cannot_revive");
+        status.with("node_id", request.node.to_string());
+        result.status = status;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
     TopologyNode updated = *found;
     const EntityGeneration previous_entity_generation = found->entity_generation;
     std::string successor_class_note;
@@ -1146,6 +1318,19 @@ MutationResult TopologyEngine::replace_endpoint_generation(
             ++publisher->rejected_mutations;
             impl_->note_rejected();
             Status status = make_status(Outcome::Retired, "endpoint.successor_not_live");
+            status.with("successor", request.successor_entity_id);
+            result.status = status;
+            result.generation = impl_->graph.generation;
+            return result;
+        }
+        // Which identity succeeds which is the registry's decision, not the caller's.
+        const auto predecessor = impl_->directory->lookup(updated.entity_id);
+        if (request.successor_entity_id != updated.entity_id && predecessor.has_value() &&
+            (!predecessor->superseded || predecessor->superseded_by != request.successor_entity_id)) {
+            ++publisher->rejected_mutations;
+            impl_->note_rejected();
+            Status status = make_status(Outcome::Conflict, "endpoint.not_the_registered_successor");
+            status.with("entity_id", updated.entity_id);
             status.with("successor", request.successor_entity_id);
             result.status = status;
             result.generation = impl_->graph.generation;
@@ -1177,8 +1362,37 @@ MutationResult TopologyEngine::replace_endpoint_generation(
         updated.entity_generation = record->generation;
         successor_class_note = request.successor_entity_id;
     } else {
-        if (!request.new_entity_generation.is_zero() &&
-            request.new_entity_generation <= updated.entity_generation) {
+        const auto refuse = [&](Outcome outcome, const char* code) {
+            ++publisher->rejected_mutations;
+            impl_->note_rejected();
+            Status status = make_status(outcome, code);
+            status.with("node_entity_generation", updated.entity_generation.to_string());
+            status.with("requested_entity_generation", request.new_entity_generation.to_string());
+            result.status = status;
+            result.generation = impl_->graph.generation;
+            return result;
+        };
+        if (request.new_entity_generation.is_zero()) {
+            return refuse(Outcome::MalformedRequest, "endpoint.generation_missing");
+        }
+        if (request.new_entity_generation < updated.entity_generation) {
+            return refuse(Outcome::StaleEntityGeneration, "endpoint.generation_older");
+        }
+        // The registry owns entity generations: a node is bound to the one it holds.
+        if (impl_->directory != nullptr) {
+            const auto record = impl_->directory->lookup(updated.entity_id);
+            if (!record.has_value()) {
+                return refuse(Outcome::UnknownEntity, "endpoint.entity_unknown");
+            }
+            if (record->retired || record->superseded) {
+                return refuse(record->retired ? Outcome::Retired : Outcome::Superseded, "endpoint.entity_not_live");
+            }
+            if (record->generation != request.new_entity_generation) {
+                return refuse(Outcome::StaleEntityGeneration, "endpoint.registry_generation_mismatch");
+            }
+        }
+        if (request.new_entity_generation == updated.entity_generation &&
+            updated.lifecycle == LifecycleState::Current) {
             impl_->note_idempotent();
             ++publisher->committed_mutations;
             Status status = make_status(Outcome::Idempotent, "endpoint.generation_unchanged");
@@ -1194,7 +1408,9 @@ MutationResult TopologyEngine::replace_endpoint_generation(
     internal::StateTxn txn(impl_->graph);
     std::vector<DiffEntry> diff;
 
-    txn.note_node_updated(updated);
+    txn.note_node_updated(*found);
+    // Bound to what the registry holds now, the node takes part in current topology again.
+    updated.lifecycle = LifecycleState::Current;
     if (updated.generation.can_advance()) {
         updated.generation = updated.generation.next();
     }
@@ -1254,6 +1470,7 @@ MutationResult TopologyEngine::replace_endpoint_generation(
     }
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "endpoint.generation_replaced");
     result.status.with("entity_generation", updated.entity_generation.to_string());
     if (!successor_class_note.empty()) {
@@ -1264,7 +1481,7 @@ MutationResult TopologyEngine::replace_endpoint_generation(
     }
     result.node = request.node;
     result.generation = impl_->graph.generation;
-    finish_diff(result, std::move(diff));
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -1306,20 +1523,40 @@ MutationResult TopologyEngine::detach_endpoint(const AuthorityContext& authority
             for (const TopologyEdgeId& edge_id : it->second) {
                 const TopologyEdge* edge = impl_->graph.find_edge(edge_id);
                 if (edge != nullptr && edge->from == request.endpoint &&
-                    edge->lifecycle == LifecycleState::Current) {
+                    edge->lifecycle == LifecycleState::Current &&
+                    (target.empty() || edge_id < target)) {
                     target = edge_id;
-                    break;
                 }
             }
         }
     }
     if (target.empty()) {
+        std::unique_lock authority_lock(impl_->authority_mutex);
+        std::unique_lock state_lock(impl_->state_mutex);
+        // The replay of a detach finds the attachment already retired.
+        const auto it = impl_->graph.edge_by_attachment.find(request.attachment.value());
+        if (!authority.attempt.empty() && it != impl_->graph.edge_by_attachment.end()) {
+            for (const TopologyEdgeId& edge_id : it->second) {
+                const TopologyEdge* edge = impl_->graph.find_edge(edge_id);
+                if (edge == nullptr || edge->from != request.endpoint) {
+                    continue;
+                }
+                const std::optional<Status> replay =
+                    impl_->replayed_attempt_locked(authority, "retire|" + edge_id.value());
+                if (replay.has_value() && replay->outcome() == Outcome::Idempotent) {
+                    result.status = *replay;
+                    result.edge = edge_id;
+                    result.generation = impl_->graph.generation;
+                    return result;
+                }
+            }
+        }
         impl_->note_rejected();
         Status status = make_status(Outcome::NotFound, "attachment.not_found");
         status.with("endpoint", request.endpoint.to_string());
         status.with("attachment", request.attachment.to_string());
         result.status = status;
-        result.generation = generation();
+        result.generation = impl_->graph.generation;
         return result;
     }
     retire.edge = target;

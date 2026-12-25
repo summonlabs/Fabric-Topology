@@ -4,8 +4,10 @@
 
 #include <chrono>
 #include <cstdint>
+#include <charconv>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -14,6 +16,20 @@
 #include "fabric_topology/runtime/registry_seed.hpp"
 
 namespace {
+
+/// The whole text is one number of the type, or nothing.
+template <class Number>
+[[nodiscard]] bool parse_number(const std::string& text, Number& value) {
+    const char* const end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+/// Seconds as a plain decimal, small enough for any clock.
+[[nodiscard]] bool parse_seconds(const std::string& text, double& value) {
+    constexpr double kLongest = 1.0e9;
+    return parse_number(text, value) && value >= 0.0 && value <= kLongest;
+}
 
 using namespace fabric_topology;
 
@@ -74,8 +90,10 @@ int main(int argc, char** argv) {
 
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        bool usable = true;
         const auto next = [&]() -> std::string {
             if (index + 1 >= argc) {
+                usable = false;
                 return {};
             }
             return argv[++index];
@@ -87,7 +105,7 @@ int main(int argc, char** argv) {
         if (argument == "--host") {
             options.host = next();
         } else if (argument == "--port") {
-            options.port = static_cast<std::uint16_t>(std::stoi(next()));
+            usable = parse_number(next(), options.port) && usable;
         } else if (argument == "--publisher") {
             const auto parsed = PublisherId::parse(next());
             if (!parsed.has_value()) {
@@ -105,9 +123,9 @@ int main(int argc, char** argv) {
         } else if (argument == "--scenario") {
             scenario_name = next();
         } else if (argument == "--scale") {
-            scale = static_cast<std::size_t>(std::stoul(next()));
+            usable = parse_number(next(), scale) && usable;
         } else if (argument == "--tiers") {
-            tiers = static_cast<std::size_t>(std::stoul(next()));
+            usable = parse_number(next(), tiers) && usable;
         } else if (argument == "--grant") {
             const auto mode = parse_mode(next());
             if (!mode.has_value()) {
@@ -123,13 +141,13 @@ int main(int argc, char** argv) {
             }
             publication_mode = *mode;
         } else if (argument == "--publish-count") {
-            publish_count = std::stoi(next());
+            usable = parse_number(next(), publish_count) && usable;
         } else if (argument == "--write-seed") {
             write_seed = next();
         } else if (argument == "--worker-boot") {
             worker_boot_override = next();
         } else if (argument == "--claimed-epoch") {
-            claimed_epoch = std::stoull(next());
+            usable = parse_number(next(), claimed_epoch) && usable;
         } else if (argument == "--token") {
             options.token = next();
         } else if (argument == "--process-label") {
@@ -139,12 +157,16 @@ int main(int argc, char** argv) {
         } else if (argument == "--query") {
             query_name = next();
         } else if (argument == "--hold-seconds") {
-            hold_seconds = std::stod(next());
+            usable = parse_seconds(next(), hold_seconds) && usable;
         } else if (argument == "--request-shutdown") {
             request_shutdown = true;
         } else {
             std::cerr << "unknown argument: " << argument << "\n";
             print_usage();
+            return 2;
+        }
+        if (!usable) {
+            std::cerr << "missing or invalid value for " << argument << "\n";
             return 2;
         }
     }

@@ -38,6 +38,15 @@ namespace fabric_topology {
 
 namespace {
 
+#ifdef _WIN32
+/// IANA ifType 237. Not every Windows SDK names it.
+constexpr unsigned long kIfTypeWman = 237;
+
+[[nodiscard]] bool interface_less(const HostInterfaceEvidence& a, const HostInterfaceEvidence& b) {
+    return a.interface_guid < b.interface_guid;
+}
+#endif
+
 [[nodiscard]] std::string sanitize_identifier(std::string_view text) {
     std::string out;
     out.reserve(text.size() + 4);
@@ -58,10 +67,6 @@ namespace {
         out.resize(kMaxIdentifierBytes);
     }
     return out;
-}
-
-[[nodiscard]] bool interface_less(const HostInterfaceEvidence& a, const HostInterfaceEvidence& b) {
-    return a.interface_guid < b.interface_guid;
 }
 
 #ifdef _WIN32
@@ -234,16 +239,16 @@ HostTopologyEvidence discover_host_topology() {
     const std::vector<std::pair<std::string, std::string>> pnp_devices = enumerate_pnp_network_devices();
 
     for (auto* adapter = addresses; adapter != nullptr; adapter = adapter->Next) {
-        HostInterfaceEvidence interface;
-        interface.interface_guid = sanitize_identifier(adapter->AdapterName);
-        interface.friendly_name = to_utf8(adapter->FriendlyName);
-        interface.description = to_utf8(adapter->Description);
-        interface.mac_address = format_mac(adapter->PhysicalAddress, adapter->PhysicalAddressLength);
-        interface.interface_type = adapter->IfType;
-        interface.mtu = adapter->Mtu;
-        interface.oper_up = adapter->OperStatus == IfOperStatusUp;
-        interface.hardware = adapter->IfType == IF_TYPE_ETHERNET_CSMACD ||
-                             adapter->IfType == IF_TYPE_IEEE80211 || adapter->IfType == IF_TYPE_IEEE80216_WMAN;
+        HostInterfaceEvidence iface;
+        iface.interface_guid = sanitize_identifier(adapter->AdapterName);
+        iface.friendly_name = to_utf8(adapter->FriendlyName);
+        iface.description = to_utf8(adapter->Description);
+        iface.mac_address = format_mac(adapter->PhysicalAddress, adapter->PhysicalAddressLength);
+        iface.interface_type = adapter->IfType;
+        iface.mtu = adapter->Mtu;
+        iface.oper_up = adapter->OperStatus == IfOperStatusUp;
+        iface.hardware = adapter->IfType == IF_TYPE_ETHERNET_CSMACD ||
+                             adapter->IfType == IF_TYPE_IEEE80211 || adapter->IfType == kIfTypeWman;
 
         for (auto* unicast = adapter->FirstUnicastAddress; unicast != nullptr; unicast = unicast->Next) {
             const std::string text = format_address(unicast->Address.lpSockaddr);
@@ -251,31 +256,31 @@ HostTopologyEvidence discover_host_topology() {
                 continue;
             }
             if (unicast->Address.lpSockaddr->sa_family == AF_INET) {
-                interface.ipv4_addresses.push_back(text);
+                iface.ipv4_addresses.push_back(text);
             } else {
-                interface.ipv6_addresses.push_back(text);
+                iface.ipv6_addresses.push_back(text);
             }
         }
         for (auto* gateway = adapter->FirstGatewayAddress; gateway != nullptr; gateway = gateway->Next) {
             const std::string text = format_address(gateway->Address.lpSockaddr);
             if (!text.empty() &&
-                std::find(interface.gateway_addresses.begin(), interface.gateway_addresses.end(), text) ==
-                    interface.gateway_addresses.end()) {
-                interface.gateway_addresses.push_back(text);
+                std::find(iface.gateway_addresses.begin(), iface.gateway_addresses.end(), text) ==
+                    iface.gateway_addresses.end()) {
+                iface.gateway_addresses.push_back(text);
             }
         }
-        std::sort(interface.ipv4_addresses.begin(), interface.ipv4_addresses.end());
-        std::sort(interface.ipv6_addresses.begin(), interface.ipv6_addresses.end());
-        std::sort(interface.gateway_addresses.begin(), interface.gateway_addresses.end());
+        std::sort(iface.ipv4_addresses.begin(), iface.ipv4_addresses.end());
+        std::sort(iface.ipv6_addresses.begin(), iface.ipv6_addresses.end());
+        std::sort(iface.gateway_addresses.begin(), iface.gateway_addresses.end());
 
         const std::string raw_guid = adapter->AdapterName;
         for (const auto& entry : pnp_devices) {
             if (entry.first == raw_guid) {
-                interface.pnp_device_id = entry.second;
+                iface.pnp_device_id = entry.second;
                 break;
             }
         }
-        evidence.interfaces.push_back(std::move(interface));
+        evidence.interfaces.push_back(std::move(iface));
     }
     std::sort(evidence.interfaces.begin(), evidence.interfaces.end(), interface_less);
 
@@ -349,11 +354,11 @@ HostDiscoveryResult build_host_publication(const HostTopologyEvidence& evidence,
     };
 
     std::size_t index = 0;
-    for (const HostInterfaceEvidence& interface : evidence.interfaces) {
+    for (const HostInterfaceEvidence& iface : evidence.interfaces) {
         ++index;
-        const std::string suffix = interface.interface_guid.empty()
+        const std::string suffix = iface.interface_guid.empty()
                                        ? std::to_string(index)
-                                       : interface.interface_guid;
+                                       : iface.interface_guid;
         const std::string nic_entity = prefix + "-nic-" + suffix;
         const std::string port_entity = prefix + "-port-" + suffix;
         const TopologyNodeId nic = add_node(nic_entity, NodeClass::Nic, TopologyTier::Endpoint);
@@ -363,7 +368,7 @@ HostDiscoveryResult build_host_publication(const HostTopologyEvidence& evidence,
                  std::optional<TopologyLayer>{TopologyLayer::Physical}, "adapter_presents_port");
 
         std::size_t address_index = 0;
-        for (const std::string& address : interface.ipv4_addresses) {
+        for (const std::string& address : iface.ipv4_addresses) {
             ++address_index;
             const std::string address_entity =
                 prefix + "-ip-" + suffix + "-" + std::to_string(address_index);
@@ -372,7 +377,7 @@ HostDiscoveryResult build_host_publication(const HostTopologyEvidence& evidence,
             add_edge(RelationClass::PresentsEndpoint, port, endpoint,
                      std::optional<TopologyLayer>{TopologyLayer::Physical}, "interface_address:" + address);
         }
-        for (const std::string& address : interface.ipv6_addresses) {
+        for (const std::string& address : iface.ipv6_addresses) {
             ++address_index;
             const std::string address_entity =
                 prefix + "-ip6-" + suffix + "-" + std::to_string(address_index);
@@ -381,7 +386,7 @@ HostDiscoveryResult build_host_publication(const HostTopologyEvidence& evidence,
             add_edge(RelationClass::PresentsEndpoint, port, endpoint,
                      std::optional<TopologyLayer>{TopologyLayer::Physical}, "interface_address:" + address);
         }
-        for (const std::string& gateway : interface.gateway_addresses) {
+        for (const std::string& gateway : iface.gateway_addresses) {
             const std::string gateway_entity = prefix + "-next-hop-" + sanitize_identifier(gateway);
             const TopologyNodeId next_hop =
                 add_node(gateway_entity, NodeClass::FabricEndpoint, TopologyTier::Gateway);

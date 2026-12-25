@@ -480,8 +480,8 @@ Debug works the same way:
 
     ctest --test-dir build -C Release --output-on-failure
 
-Seventeen test executables cover the core graph model and mutation semantics, structural
-invariants, generation semantics, authority and fencing, reconciliation, determinism, traversal,
+Eighteen test executables cover the core graph model and mutation semantics, the contract
+regressions, structural invariants, generation semantics, authority and fencing, reconciliation, determinism, traversal,
 persistence, persistence corruption, resource bounds, seeded property testing, deterministic race
 tests, adversarial hardening, the wire codec, real host discovery, the synthetic scenarios and the
 multi-process distributed proofs.

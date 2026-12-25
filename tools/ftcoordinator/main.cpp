@@ -5,10 +5,12 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <charconv>
 #include <iostream>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -17,6 +19,20 @@
 #include "fabric_topology/runtime/registry_seed.hpp"
 
 namespace {
+
+/// The whole text is one number of the type, or nothing.
+template <class Number>
+[[nodiscard]] bool parse_number(const std::string& text, Number& value) {
+    const char* const end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end;
+}
+
+/// Seconds as a plain decimal, small enough for any clock.
+[[nodiscard]] bool parse_seconds(const std::string& text, double& value) {
+    constexpr double kLongest = 1.0e9;
+    return parse_number(text, value) && value >= 0.0 && value <= kLongest;
+}
 
 using namespace fabric_topology;
 
@@ -56,8 +72,10 @@ int main(int argc, char** argv) {
 
     for (int index = 1; index < argc; ++index) {
         const std::string argument = argv[index];
+        bool usable = true;
         const auto next = [&]() -> std::string {
             if (index + 1 >= argc) {
+                usable = false;
                 return {};
             }
             return argv[++index];
@@ -69,7 +87,7 @@ int main(int argc, char** argv) {
         if (argument == "--bind") {
             options.bind_address = next();
         } else if (argument == "--port") {
-            options.port = static_cast<std::uint16_t>(std::stoi(next()));
+            usable = parse_number(next(), options.port) && usable;
         } else if (argument == "--port-file") {
             port_file = next();
         } else if (argument == "--state") {
@@ -79,9 +97,9 @@ int main(int argc, char** argv) {
         } else if (argument == "--token") {
             options.token = next();
         } else if (argument == "--max-sessions") {
-            options.max_sessions = static_cast<std::size_t>(std::stoul(next()));
+            usable = parse_number(next(), options.max_sessions) && usable;
         } else if (argument == "--exit-after-seconds") {
-            exit_after_seconds = std::stod(next());
+            usable = parse_seconds(next(), exit_after_seconds) && usable;
         } else if (argument == "--domain") {
             DomainDefinition definition;
             const std::string id = next();
@@ -115,6 +133,10 @@ int main(int argc, char** argv) {
             print_usage();
             return 2;
         }
+        if (!usable) {
+            std::cerr << "missing or invalid value for " << argument << "\n";
+            return 2;
+        }
     }
 
     if (!state_path.empty()) {
@@ -135,6 +157,11 @@ int main(int argc, char** argv) {
 
     LoadReport report;
     std::unique_ptr<TopologyEngine> engine = TopologyEngine::open(options.engine, report);
+    if (!outcome_is_success(report.status.outcome())) {
+        // Starting empty would replace the state that could not be read.
+        std::cerr << "failed to recover " << state_path << ": " << report.status.one_line() << "\n";
+        return 1;
+    }
     if (report.loaded) {
         std::cout << "recovered=true generation=" << report.generation.to_string()
                   << " coordinator_epoch=" << report.coordinator_epoch.to_string()

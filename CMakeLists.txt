@@ -140,7 +140,8 @@ target_include_directories(fabric_topology_runtime
         ${CMAKE_CURRENT_SOURCE_DIR}/src)
 
 target_compile_features(fabric_topology_runtime PUBLIC cxx_std_20)
-target_link_libraries(fabric_topology_runtime PUBLIC fabric_topology)
+find_package(Threads REQUIRED)
+target_link_libraries(fabric_topology_runtime PUBLIC fabric_topology Threads::Threads)
 fabric_topology_apply_profile(fabric_topology_runtime)
 
 if(WIN32)
@@ -196,6 +197,7 @@ if(FABRIC_TOPOLOGY_BUILD_TESTS)
     fabric_topology_add_test(ft_test_reconciliation tests/core/test_reconciliation.cpp)
     fabric_topology_add_test(ft_test_determinism tests/core/test_determinism.cpp)
     fabric_topology_add_test(ft_test_traversal tests/core/test_traversal.cpp)
+    fabric_topology_add_test(ft_test_contract tests/core/test_contract.cpp)
     fabric_topology_add_test(ft_test_persistence tests/persistence/test_persistence.cpp)
     fabric_topology_add_test(ft_test_persistence_corruption tests/persistence/test_corruption.cpp)
     fabric_topology_add_test(ft_test_bounds tests/bounds/test_bounds.cpp)
@@ -210,9 +212,10 @@ if(FABRIC_TOPOLOGY_BUILD_TESTS)
     target_link_libraries(ft_test_distributed PRIVATE fabric_topology_test_support)
     fabric_topology_apply_profile(ft_test_distributed)
     target_compile_definitions(ft_test_distributed PRIVATE
+        FT_CLI_EXE="$<TARGET_FILE:ftcli>"
         FT_COORDINATOR_EXE="$<TARGET_FILE:ftcoordinator>"
         FT_PUBLISHER_EXE="$<TARGET_FILE:ftpublisher>")
-    add_dependencies(ft_test_distributed ftcoordinator ftpublisher)
+    add_dependencies(ft_test_distributed ftcli ftcoordinator ftpublisher)
     add_test(NAME ft_test_distributed COMMAND ft_test_distributed)
     set_tests_properties(ft_test_distributed PROPERTIES SKIP_RETURN_CODE 77)
 endif()

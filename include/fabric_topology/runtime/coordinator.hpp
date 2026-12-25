@@ -77,6 +77,9 @@ private:
     [[nodiscard]] GrantMode delegated_mode(const TopologyDomainId& domain) const;
     void accept_loop();
     void run_session(std::shared_ptr<Session> session);
+    /// Join and drop finished sessions until fewer than max_sessions are kept.
+    void reap_finished_sessions_locked();
+    void stop_locked();
 
     CoordinatorOptions options_;
     std::unique_ptr<TopologyEngine> engine_;
@@ -89,6 +92,10 @@ private:
     std::atomic<std::uint64_t> rejected_sessions_{0};
     std::atomic<std::uint64_t> published_publications_{0};
     mutable std::mutex sessions_mutex_;
+    /// Serializes start() and stop(). Never taken by a coordinator thread.
+    std::mutex lifecycle_mutex_;
+    /// How the durable image was recovered. start() refuses a coordinator without its state.
+    Status recovery_;
 };
 
 }  // namespace fabric_topology::runtime

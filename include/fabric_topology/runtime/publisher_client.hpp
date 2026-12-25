@@ -71,6 +71,7 @@ public:
 private:
     [[nodiscard]] bool send_frame(MessageType type, std::string_view payload, std::string& error);
     [[nodiscard]] ReceiveOutcome await(MessageType expected, ReceivedFrame& frame, std::string& error);
+    [[nodiscard]] ReceiveOutcome await_frame(MessageType expected, ReceivedFrame& frame, std::string& error);
 
     PublisherClientOptions options_;
     FrameTransport transport_;

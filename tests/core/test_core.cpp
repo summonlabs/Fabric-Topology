@@ -20,12 +20,6 @@ TopologyNodeId require_node(const MutationResult& result) {
     return *result.node;
 }
 
-TopologyEdgeId require_edge(const MutationResult& result) {
-    FT_CHECK(result.accepted());
-    FT_CHECK(result.edge.has_value());
-    return *result.edge;
-}
-
 }  // namespace
 
 FT_TEST(core, node_lifecycle_and_queries) {

@@ -14,7 +14,9 @@
 #include <optional>
 #include <ostream>
 #include <sstream>
+#include <charconv>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "fabric_topology/fabric_topology.hpp"
@@ -55,6 +57,14 @@ void print_usage(std::ostream& out) {
            "  scenarios\n"
            "  query --host ADDRESS --port N --name QUERY [--argument ARG]\n"
            "  version\n";
+}
+
+/// The whole text is one number of the type, or nothing.
+template <class Number>
+[[nodiscard]] bool parse_number(const std::string& text, Number& value) {
+    const char* const end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    return !text.empty() && parsed.ec == std::errc{} && parsed.ptr == end;
 }
 
 struct Arguments {
@@ -111,15 +121,24 @@ std::optional<Arguments> parse(const std::vector<std::string>& arguments, std::o
         } else if (argument == "--port") {
             std::string value;
             if (!next(value)) return std::nullopt;
-            parsed.port = static_cast<std::uint16_t>(std::stoi(value));
+            if (!parse_number(value, parsed.port)) {
+                error << "invalid value for " << argument << ": " << value << "\n";
+                return std::nullopt;
+            }
         } else if (argument == "--scale") {
             std::string value;
             if (!next(value)) return std::nullopt;
-            parsed.scale = static_cast<std::size_t>(std::stoul(value));
+            if (!parse_number(value, parsed.scale)) {
+                error << "invalid value for " << argument << ": " << value << "\n";
+                return std::nullopt;
+            }
         } else if (argument == "--tiers") {
             std::string value;
             if (!next(value)) return std::nullopt;
-            parsed.tiers = static_cast<std::size_t>(std::stoul(value));
+            if (!parse_number(value, parsed.tiers)) {
+                error << "invalid value for " << argument << ": " << value << "\n";
+                return std::nullopt;
+            }
         } else {
             error << "unknown option: " << argument << "\n";
             return std::nullopt;
@@ -140,7 +159,7 @@ std::optional<LoadedEngine> load_engine(const Arguments& arguments, std::ostream
     }
     LoadedEngine loaded;
     TopologyEngineOptions options;
-    options.directory = std::make_shared<InMemoryEntityDirectory>();
+    // There is no registry next to an image. An empty one would call every entity unknown.
     options.persistence_path = arguments.state;
     loaded.engine = TopologyEngine::open(options, loaded.report);
     if (loaded.report.status.outcome() != Outcome::Ok &&

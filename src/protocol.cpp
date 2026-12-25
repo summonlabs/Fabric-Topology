@@ -22,15 +22,6 @@ namespace fabric_topology {
 
 namespace {
 
-[[nodiscard]] Explanation protocol_error(const char* code, std::string detail) {
-    Explanation explanation;
-    explanation.set_outcome(Outcome::ProtocolViolation).set_code(code);
-    if (!detail.empty()) {
-        explanation.with("detail", std::move(detail));
-    }
-    return explanation;
-}
-
 void write_optional_id(RecordWriter& writer, bool present, const std::string& value) {
     writer.boolean(present);
     writer.text(present ? std::string_view(value) : std::string_view{});
@@ -53,25 +44,6 @@ void encode_metadata_items(const Metadata& metadata, RecordWriter& writer) {
     }
 }
 
-[[nodiscard]] bool decode_metadata_items(RecordReader& reader, Metadata& metadata) {
-    const std::uint32_t count = reader.u32();
-    if (!reader.ok() || count > Limits{}.max_metadata_entries) {
-        return reader.fail("metadata.count");
-    }
-    for (std::uint32_t i = 0; i < count; ++i) {
-        const std::string key = reader.text(Limits{}.max_metadata_key_bytes);
-        const std::string value = reader.text(Limits{}.max_metadata_value_bytes);
-        if (!reader.ok()) {
-            return false;
-        }
-        const Status status = metadata.set(key, value, Limits{});
-        if (status.outcome() != Outcome::Ok) {
-            return reader.fail("metadata.entry");
-        }
-    }
-    return true;
-}
-
 void encode_diff_entry(const DiffEntry& entry, RecordWriter& writer) {
     writer.u8(static_cast<std::uint8_t>(entry.kind));
     writer.text(entry.key);
@@ -81,17 +53,20 @@ void encode_diff_entry(const DiffEntry& entry, RecordWriter& writer) {
     writer.text(entry.after);
 }
 
+/// A rendered node or relationship carries several identifiers and its metadata.
+constexpr std::size_t kMaxDiffTextBytes = 16384;
+
 [[nodiscard]] bool decode_diff_entry(RecordReader& reader, DiffEntry& entry) {
     const std::uint8_t kind = reader.u8();
     if (!reader.ok() || kind >= kDiffKindCount) {
         return reader.fail("diff.kind");
     }
     entry.kind = static_cast<DiffKind>(kind);
-    entry.key = reader.text(Limits{}.max_string_bytes);
+    entry.key = reader.text(kMaxDiffTextBytes);
     entry.node = TopologyNodeId::from_trusted(reader.text(kMaxIdentifierBytes));
     entry.edge = TopologyEdgeId::from_trusted(reader.text(kMaxIdentifierBytes));
-    entry.before = reader.text(Limits{}.max_string_bytes);
-    entry.after = reader.text(Limits{}.max_string_bytes);
+    entry.before = reader.text(kMaxDiffTextBytes);
+    entry.after = reader.text(kMaxDiffTextBytes);
     return reader.ok();
 }
 
@@ -644,7 +619,8 @@ bool decode_message(RecordReader& reader, QueryResultMessage& message) {
     if (!decode_explanation(reader, message.status)) {
         return false;
     }
-    message.text = reader.text(Limits{}.max_string_bytes * 4U);
+    // A listing is as long as the topology; the frame bounds it.
+    message.text = reader.text(Limits{}.max_frame_payload_bytes);
     return reader.ok();
 }
 

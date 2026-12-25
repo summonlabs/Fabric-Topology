@@ -14,16 +14,6 @@
 
 namespace fabric_topology {
 
-namespace {
-
-[[nodiscard]] Status make_status(Outcome outcome, const char* code) {
-    Status status;
-    status.set_outcome(outcome).set_code(code);
-    return status;
-}
-
-}  // namespace
-
 SnapshotScope SnapshotScope::of_domain(TopologyDomainId domain) {
     SnapshotScope scope;
     scope.whole_topology = false;

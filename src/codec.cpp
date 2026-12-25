@@ -48,8 +48,7 @@ void RecordWriter::optional_text(bool present, std::string_view text) {
 // RecordReader
 // ---------------------------------------------------------------------------
 
-RecordReader::RecordReader(std::string_view data, const Limits& limits)
-    : data_(data), limits_(&limits) {}
+RecordReader::RecordReader(std::string_view data, const Limits&) : data_(data) {}
 
 bool RecordReader::need(std::size_t bytes) {
     if (!ok_) {

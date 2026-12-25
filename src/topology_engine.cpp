@@ -99,8 +99,8 @@ std::optional<GrantMode> grant_mode_from_string(std::string_view text) noexcept 
 
 namespace internal {
 
-void AttemptLedger::record(const std::string& key) {
-    if (keys_.insert(key).second) {
+void AttemptLedger::record(const std::string& key, std::string content) {
+    if (keys_.emplace(key, std::move(content)).second) {
         order_.push_back(key);
         while (order_.size() > kCapacity) {
             keys_.erase(order_.front());
@@ -109,7 +109,10 @@ void AttemptLedger::record(const std::string& key) {
     }
 }
 
-bool AttemptLedger::seen(const std::string& key) const { return keys_.find(key) != keys_.end(); }
+const std::string* AttemptLedger::find(const std::string& key) const {
+    const auto it = keys_.find(key);
+    return it == keys_.end() ? nullptr : &it->second;
+}
 
 }  // namespace internal
 
@@ -123,6 +126,100 @@ TopologyEngine::Impl::Impl(TopologyEngineOptions options_in)
       directory(options.directory),
       graph(options.limits),
       coordinator_epoch(options.initial_coordinator_epoch) {}
+
+namespace {
+
+/// Attempts and publications share one ledger; '|' cannot occur in an identifier.
+[[nodiscard]] std::string attempt_key(const AuthorityContext& authority) {
+    return "attempt|" + authority.publisher.value() + "|" + authority.attempt.value();
+}
+
+}  // namespace
+
+std::optional<Status> TopologyEngine::Impl::replayed_attempt_locked(const AuthorityContext& authority,
+                                                                    const std::string& content) {
+    if (authority.attempt.empty()) {
+        return std::nullopt;
+    }
+    // Only a publisher with live authority hears about its own attempts. Everybody else is
+    // refused by the full check that follows, with the precise reason.
+    PublisherState* publisher = nullptr;
+    if (check_authority_locked(authority, TopologyDomainId{}, GrantMode::None, &publisher).outcome() !=
+        Outcome::Ok) {
+        return std::nullopt;
+    }
+    const std::string* known = attempts.find(attempt_key(authority));
+    if (known == nullptr) {
+        return std::nullopt;
+    }
+    if (*known != content) {
+        ++publisher->rejected_mutations;
+        note_rejected();
+        Status status = make_status(Outcome::Conflict, "authority.attempt_reused");
+        status.with("attempt", authority.attempt.to_string());
+        return status;
+    }
+    ++publisher->committed_mutations;
+    note_idempotent();
+    Status status = make_status(Outcome::Idempotent, "authority.attempt_replayed");
+    status.with("attempt", authority.attempt.to_string());
+    return status;
+}
+
+void TopologyEngine::Impl::remember_attempt_locked(const AuthorityContext& authority,
+                                                   const std::string& content) {
+    if (!authority.attempt.empty()) {
+        attempts.record(attempt_key(authority), content);
+    }
+}
+
+Status TopologyEngine::Impl::demote_boot_locked(const WorkerBootId& boot, std::size_t& demoted) {
+    demoted = 0;
+    internal::StateTxn txn(graph);
+    std::vector<TopologyEdgeId> affected;
+    for (const auto& entry : graph.edges) {
+        if (entry.second.provenance.worker_boot == boot &&
+            entry.second.lifecycle == LifecycleState::Current) {
+            affected.push_back(entry.first);
+        }
+    }
+    std::sort(affected.begin(), affected.end());
+    for (const TopologyEdgeId& edge_id : affected) {
+        const TopologyEdge* found = graph.find_edge(edge_id);
+        if (found == nullptr) {
+            continue;
+        }
+        TopologyEdge edge = *found;
+        txn.note_edge_updated(edge);
+        edge.lifecycle = LifecycleState::RevalidationRequired;
+        if (edge.generation.can_advance()) {
+            edge.generation = edge.generation.next();
+        }
+        graph.update_edge(edge);
+        ++demoted;
+    }
+    if (demoted != 0) {
+        if (!graph.generation.can_advance()) {
+            txn.rollback();
+            demoted = 0;
+            return make_status(Outcome::ResourceLimit, "generation.exhausted");
+        }
+        txn.note_generation(graph.generation);
+        graph.generation = graph.generation.next();
+    }
+    // The fence itself is durable as well: a restart must not bring the incarnation back.
+    const Status persisted = persist_change_locked();
+    if (persisted.outcome() != Outcome::Ok) {
+        txn.rollback();
+        demoted = 0;
+        return persisted;
+    }
+    txn.commit();
+    if (demoted != 0) {
+        ++generation_advances;
+    }
+    return make_status(Outcome::Ok, "fence.demoted");
+}
 
 bool TopologyEngine::Impl::boot_is_fenced_locked(std::string_view boot) const {
     return fenced_boots.find(std::string(boot)) != fenced_boots.end();
@@ -206,6 +303,8 @@ std::unique_ptr<TopologyEngine> TopologyEngine::open(TopologyEngineOptions optio
     const std::string& path = engine->impl_->options.persistence_path;
     if (!path.empty()) {
         report = engine->load_from(path);
+        engine->impl_->image_unrecovered =
+            !report.loaded && !outcome_is_success(report.status.outcome());
     } else {
         report.status.set_outcome(Outcome::Ok).set_code("persistence.not_configured");
         report.loaded = false;
@@ -220,6 +319,10 @@ std::unique_ptr<TopologyEngine> TopologyEngine::open(TopologyEngineOptions optio
 Status TopologyEngine::define_domain(const DomainDefinition& definition) {
     if (definition.id.empty()) {
         return make_status(Outcome::MalformedRequest, "domain.id_missing");
+    }
+    if (!internal::identifier_usable(definition.id) ||
+        definition.anchor_entity_id.size() > impl_->limits.max_identifier_bytes) {
+        return make_status(Outcome::MalformedRequest, "domain.identifier_invalid");
     }
     if (!definition.anchor_entity_id.empty() && impl_->directory != nullptr) {
         const auto record = impl_->directory->lookup(definition.anchor_entity_id);
@@ -274,6 +377,12 @@ Status TopologyEngine::define_domain(const DomainDefinition& definition) {
 
     impl_->graph.domain_definitions.emplace(definition.id, definition);
     impl_->graph.domains[definition.id];
+    const Status persisted = impl_->persist_change_locked();
+    if (persisted.outcome() != Outcome::Ok) {
+        impl_->graph.domains.erase(definition.id);
+        impl_->graph.domain_definitions.erase(definition.id);
+        return persisted;
+    }
     return make_status(Outcome::Committed, "domain.defined");
 }
 
@@ -294,6 +403,11 @@ Status TopologyEngine::define_cross_domain_rule(const CrossDomainRule& rule) {
         }
     }
     impl_->graph.cross_domain_rules.push_back(rule);
+    const Status persisted = impl_->persist_change_locked();
+    if (persisted.outcome() != Outcome::Ok) {
+        impl_->graph.cross_domain_rules.pop_back();
+        return persisted;
+    }
     return make_status(Outcome::Committed, "cross_domain.defined");
 }
 
@@ -326,11 +440,16 @@ Status TopologyEngine::register_publisher(const PublisherRegistration& registrat
     if (registration.publisher.empty() || registration.worker_boot.empty()) {
         return make_status(Outcome::MalformedRequest, "registration.incomplete");
     }
+    if (!internal::identifier_usable(registration.publisher) ||
+        !internal::identifier_usable(registration.worker_boot)) {
+        return make_status(Outcome::MalformedRequest, "registration.identifier_invalid");
+    }
     if (registration.reason.size() > impl_->limits.max_string_bytes) {
         return make_status(Outcome::ResourceLimit, "registration.reason_too_long");
     }
 
     std::unique_lock authority_lock(impl_->authority_mutex);
+    std::unique_lock state_lock(impl_->state_mutex);
     if (impl_->boot_is_fenced_locked(registration.worker_boot.value())) {
         Status status = make_status(Outcome::StaleWorkerBoot, "registration.boot_fenced");
         status.with("worker_boot", registration.worker_boot.to_string());
@@ -360,11 +479,19 @@ Status TopologyEngine::register_publisher(const PublisherRegistration& registrat
             return make_status(Outcome::Idempotent, "registration.unchanged");
         }
         // A new incarnation replaces the previous registration for the same publisher id.
-        const std::string previous_boot = it->second.worker_boot.value();
-        if (previous_boot != registration.worker_boot.value()) {
-            impl_->fenced_boots.insert(previous_boot);
-        }
+        const WorkerBootId previous_boot = it->second.worker_boot;
         it->second = state;
+        if (previous_boot != registration.worker_boot) {
+            // What the previous incarnation asserted has lost its evidence stream.
+            impl_->fenced_boots.insert(previous_boot.value());
+            std::size_t demoted = 0;
+            const Status fenced = impl_->demote_boot_locked(previous_boot, demoted);
+            if (fenced.outcome() != Outcome::Ok) {
+                it->second.fenced = true;
+                it->second.fence_reason = "previous incarnation could not be fenced durably";
+                return fenced;
+            }
+        }
         return make_status(Outcome::Committed, "registration.replaced");
     }
 
@@ -377,18 +504,40 @@ Status TopologyEngine::fence_publisher(const PublisherId& publisher, const Worke
     if (publisher.empty() || boot.empty()) {
         return make_status(Outcome::MalformedRequest, "fence.incomplete");
     }
+    if (!internal::identifier_usable(boot)) {
+        return make_status(Outcome::MalformedRequest, "fence.identifier_invalid");
+    }
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+    // A refused request fences nobody: the boot may belong to another live publisher.
+    for (const auto& entry : impl_->publishers) {
+        if (entry.second.worker_boot == boot && entry.second.publisher != publisher) {
+            Status status = make_status(Outcome::StaleWorkerBoot, "fence.boot_of_another_publisher");
+            status.with("publisher", publisher.to_string());
+            status.with("worker_boot", boot.to_string());
+            return status;
+        }
+    }
     impl_->fenced_boots.insert(boot.value());
 
     const auto it = impl_->publishers.find(publisher.value());
     if (it == impl_->publishers.end()) {
+        std::size_t stale = 0;
+        const Status fenced = impl_->demote_boot_locked(boot, stale);
+        if (fenced.outcome() != Outcome::Ok) {
+            return fenced;
+        }
         Status status = make_status(Outcome::StaleAuthority, "fence.publisher_unregistered");
         status.with("publisher", publisher.to_string());
         status.with("worker_boot", boot.to_string());
         return status;
     }
     if (it->second.worker_boot != boot) {
+        std::size_t stale = 0;
+        const Status fenced = impl_->demote_boot_locked(boot, stale);
+        if (fenced.outcome() != Outcome::Ok) {
+            return fenced;
+        }
         Status status = make_status(Outcome::StaleWorkerBoot, "fence.boot_mismatch");
         status.with("registered_boot", it->second.worker_boot.to_string());
         status.with("request_boot", boot.to_string());
@@ -432,14 +581,17 @@ Status TopologyEngine::fence_publisher(const PublisherId& publisher, const Worke
         }
         txn.note_generation(impl_->graph.generation);
         impl_->graph.generation = impl_->graph.generation.next();
-        ++impl_->generation_advances;
-        const Status persisted = impl_->persist_locked();
-        if (persisted.outcome() != Outcome::Ok) {
-            txn.rollback();
-            return persisted;
-        }
+    }
+    // The fence is durable even when it demoted nothing.
+    const Status persisted = impl_->persist_change_locked();
+    if (persisted.outcome() != Outcome::Ok) {
+        txn.rollback();
+        return persisted;
     }
     txn.commit();
+    if (demoted != 0) {
+        ++impl_->generation_advances;
+    }
 
     if (already_fenced) {
         Status status = make_status(Outcome::Idempotent, "fence.already_fenced");
@@ -461,7 +613,7 @@ Status TopologyEngine::fence_publisher(const PublisherId& publisher, const Worke
 std::size_t TopologyEngine::fence_boot(const WorkerBootId& boot, std::string_view reason,
                                        bool include_unregistered) {
     (void)include_unregistered;
-    if (boot.empty()) {
+    if (!internal::identifier_usable(boot)) {
         return 0;
     }
     std::unique_lock authority_lock(impl_->authority_mutex);
@@ -476,45 +628,9 @@ std::size_t TopologyEngine::fence_boot(const WorkerBootId& boot, std::string_vie
         }
     }
 
-    internal::StateTxn txn(impl_->graph);
+    // The publishers stay fenced even if the demotion cannot be made durable.
     std::size_t demoted = 0;
-    std::vector<TopologyEdgeId> affected;
-    for (const auto& entry : impl_->graph.edges) {
-        if (entry.second.provenance.worker_boot == boot &&
-            entry.second.lifecycle == LifecycleState::Current) {
-            affected.push_back(entry.first);
-        }
-    }
-    std::sort(affected.begin(), affected.end());
-    for (const TopologyEdgeId& edge_id : affected) {
-        const TopologyEdge* found = impl_->graph.find_edge(edge_id);
-        if (found == nullptr) {
-            continue;
-        }
-        TopologyEdge edge = *found;
-        txn.note_edge_updated(edge);
-        edge.lifecycle = LifecycleState::RevalidationRequired;
-        if (edge.generation.can_advance()) {
-            edge.generation = edge.generation.next();
-        }
-        impl_->graph.update_edge(edge);
-        ++demoted;
-    }
-    if (demoted != 0) {
-        if (!impl_->graph.generation.can_advance()) {
-            txn.rollback();
-            return fenced;
-        }
-        txn.note_generation(impl_->graph.generation);
-        impl_->graph.generation = impl_->graph.generation.next();
-        ++impl_->generation_advances;
-        const Status persisted = impl_->persist_locked();
-        if (persisted.outcome() != Outcome::Ok) {
-            txn.rollback();
-            return fenced;
-        }
-    }
-    txn.commit();
+    static_cast<void>(impl_->demote_boot_locked(boot, demoted));
     return fenced;
 }
 
@@ -552,6 +668,8 @@ CoordinatorEpoch TopologyEngine::advance_coordinator_epoch(std::string_view reas
     if (!impl_->coordinator_epoch.can_advance()) {
         return impl_->coordinator_epoch;
     }
+    const CoordinatorEpoch previous_epoch = impl_->coordinator_epoch;
+    const std::unordered_map<std::string, PublisherState> previous_publishers = impl_->publishers;
     impl_->coordinator_epoch = impl_->coordinator_epoch.next();
 
     // Process-local publisher authority never survives a coordinator restart.
@@ -585,20 +703,21 @@ CoordinatorEpoch TopologyEngine::advance_coordinator_epoch(std::string_view reas
         }));
         changed = true;
     }
-    if (changed) {
-        if (impl_->graph.generation.can_advance()) {
-            txn.note_generation(impl_->graph.generation);
-            impl_->graph.generation = impl_->graph.generation.next();
-            ++impl_->generation_advances;
-        }
-        const Status persisted = impl_->persist_locked();
-        if (!persisted.has("persistence.ok") && persisted.outcome() != Outcome::Ok &&
-            persisted.outcome() != Outcome::Committed) {
-            txn.rollback();
-        }
-    } else {
-        txn.commit();
+    if (changed && impl_->graph.generation.can_advance()) {
+        txn.note_generation(impl_->graph.generation);
+        impl_->graph.generation = impl_->graph.generation.next();
+        ++impl_->generation_advances;
     }
+    // The new epoch is durable before anyone learns it. If it cannot be written, nothing
+    // has happened: the caller sees the epoch it already had.
+    const Status persisted = impl_->persist_change_locked();
+    if (persisted.outcome() != Outcome::Ok) {
+        txn.rollback();
+        impl_->coordinator_epoch = previous_epoch;
+        impl_->publishers = previous_publishers;
+        return impl_->coordinator_epoch;
+    }
+    txn.commit();
     return impl_->coordinator_epoch;
 }
 
@@ -666,6 +785,12 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
         result.status = make_status(Outcome::ResourceLimit, "node.entity_id_too_long");
         return result;
     }
+    if (!detail::is_valid_identifier(request.entity_id, impl_->limits.max_identifier_bytes) ||
+        (request.node_id.has_value() && !request.node_id->empty() &&
+         !internal::identifier_usable(*request.node_id))) {
+        result.status = make_status(Outcome::MalformedRequest, "node.identifier_invalid");
+        return result;
+    }
     if (request.node_class == NodeClass::Unknown) {
         result.status = make_status(Outcome::MalformedRequest, "node.node_class_unknown");
         return result;
@@ -682,6 +807,15 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
 
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "add_node|" + request.entity_id + "|" + request.domain.value() + "|" +
+                                        to_string(request.node_class) + "|" + to_string(request.tier) + "|" +
+                                        request.metadata.render();
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     // An undeclared scope is a malformed request, not an authority problem: report it before
     // authority is considered so the caller gets the precise cause.
@@ -790,6 +924,29 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
             result.generation = impl_->graph.generation;
             return result;
         }
+        // The caller's authority covers the requested scope, not whatever scope the node is in.
+        if (existing->domain != request.domain) {
+            ++publisher->rejected_mutations;
+            impl_->note_rejected();
+            Status status = make_status(Outcome::DomainViolation, "node.scope_mismatch");
+            status.with("node_id", node_id.to_string());
+            status.with("node_domain", existing->domain.to_string());
+            status.with("requested_domain", request.domain.to_string());
+            result.status = status;
+            result.generation = impl_->graph.generation;
+            return result;
+        }
+        if (existing->node_class != request.node_class) {
+            ++publisher->rejected_mutations;
+            impl_->note_rejected();
+            Status status = make_status(Outcome::IncompatibleEntityClass, "node.class_mismatch");
+            status.with("node_id", node_id.to_string());
+            status.with("node_class", to_string(existing->node_class));
+            status.with("requested_class", to_string(request.node_class));
+            result.status = status;
+            result.generation = impl_->graph.generation;
+            return result;
+        }
         TopologyNode updated = *existing;
         const bool unchanged = updated.entity_generation == record->generation &&
                                updated.tier == request.tier &&
@@ -814,6 +971,14 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
             updated.generation = updated.generation.next();
         }
         updated.last_validated_generation = impl_->graph.generation;
+        updated.provenance.publisher = authority.publisher;
+        updated.provenance.worker_boot = authority.worker_boot;
+        updated.provenance.coordinator_epoch = authority.coordinator_epoch;
+        updated.provenance.source = DiscoverySource::OperatorDeclaration;
+        updated.provenance.evidence_type = PublicationType::Real;
+        updated.provenance.evidence_generation = authority.evidence_generation;
+        updated.provenance.publication = authority.publication;
+        updated.provenance.last_validated_generation = impl_->graph.generation;
         impl_->graph.update_node(updated);
 
         if (previous_generation != updated.entity_generation) {
@@ -896,7 +1061,7 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
     impl_->graph.generation = impl_->graph.generation.next();
     ++impl_->generation_advances;
 
-    const Status persisted = impl_->persist_locked();
+    const Status persisted = impl_->persist_change_locked();
     if (persisted.outcome() != Outcome::Ok) {
         txn.rollback();
         impl_->note_rejected();
@@ -917,12 +1082,11 @@ MutationResult TopologyEngine::add_node(const AuthorityContext& authority, const
 
     ++publisher->committed_mutations;
     impl_->note_committed();
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "node.committed");
     result.node = node_id;
     result.generation = impl_->graph.generation;
-    result.diff.entries = std::move(diff);
-    result.diff.from_generation = TopologyGeneration{result.generation.value() - 1};
-    result.diff.to_generation = result.generation;
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 
@@ -934,6 +1098,14 @@ MutationResult TopologyEngine::remove_node(const AuthorityContext& authority, co
     }
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
+
+    const std::string attempt_content = "remove_node|" + request.node.value() +
+                                        (request.cascade_relationships ? "|cascade" : "");
+    if (const std::optional<Status> replay = impl_->replayed_attempt_locked(authority, attempt_content)) {
+        result.status = *replay;
+        result.generation = impl_->graph.generation;
+        return result;
+    }
 
     const TopologyNode* node = impl_->graph.find_node(request.node);
     if (node == nullptr) {
@@ -978,6 +1150,25 @@ MutationResult TopologyEngine::remove_node(const AuthorityContext& authority, co
         return result;
     }
 
+    // A cascade reaches only as far as the caller's authority: a relationship that belongs
+    // to another scope needs a grant there.
+    if (has_edges) {
+        for (const TopologyEdgeId& edge_id : incident_it->second) {
+            const TopologyEdge* incident = impl_->graph.find_edge(edge_id);
+            if (incident == nullptr || incident->domain == node->domain) {
+                continue;
+            }
+            const Status scope_status = impl_->check_authority_locked(
+                authority, incident->domain, GrantMode::AuthoritativeWrite, nullptr);
+            if (scope_status.outcome() != Outcome::Ok) {
+                ++publisher->rejected_mutations;
+                impl_->note_rejected();
+                result.status = scope_status;
+                result.generation = impl_->graph.generation;
+                return result;
+            }
+        }
+    }
     // Capture everything that the diff and the undo log need before anything is erased: a
     // pointer into the graph must never outlive the erase that invalidates it.
     const TopologyNode removed_node = *node;
@@ -1004,6 +1195,7 @@ MutationResult TopologyEngine::remove_node(const AuthorityContext& authority, co
         diff.push_back(std::move(entry));
     }
 
+    internal::release_missing_support(impl_->graph, &txn, diff);
     txn.note_node_erased(removed_node);
     impl_->graph.erase_node(request.node);
 
@@ -1026,7 +1218,7 @@ MutationResult TopologyEngine::remove_node(const AuthorityContext& authority, co
     impl_->graph.generation = impl_->graph.generation.next();
     ++impl_->generation_advances;
 
-    const Status persisted = impl_->persist_locked();
+    const Status persisted = impl_->persist_change_locked();
     if (persisted.outcome() != Outcome::Ok) {
         txn.rollback();
         impl_->note_rejected();
@@ -1039,18 +1231,11 @@ MutationResult TopologyEngine::remove_node(const AuthorityContext& authority, co
 
     ++publisher->committed_mutations;
     impl_->note_committed();
-    std::sort(diff.begin(), diff.end(), [](const DiffEntry& a, const DiffEntry& b) {
-        if (a.kind != b.kind) {
-            return static_cast<std::uint8_t>(a.kind) < static_cast<std::uint8_t>(b.kind);
-        }
-        return a.key < b.key;
-    });
+    impl_->remember_attempt_locked(authority, attempt_content);
     result.status = make_status(Outcome::Committed, "node.removed");
     result.node = request.node;
     result.generation = impl_->graph.generation;
-    result.diff.entries = std::move(diff);
-    result.diff.from_generation = TopologyGeneration{result.generation.value() - 1};
-    result.diff.to_generation = result.generation;
+    internal::finish_diff(result, std::move(diff));
     return result;
 }
 

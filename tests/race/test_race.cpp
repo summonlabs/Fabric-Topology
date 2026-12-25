@@ -272,6 +272,10 @@ FT_TEST(race, snapshot_races_with_mutation) {
         }
     });
 
+    // The race needs a reader that is under way.
+    while (snapshots.load() == 0) {
+        std::this_thread::yield();
+    }
     for (int index = 0; index < 40; ++index) {
         static_cast<void>(
             fixture.add_node("ent-post-" + std::to_string(index), NodeClass::Switch, TopologyTier::Leaf));

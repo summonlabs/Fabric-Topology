@@ -4,13 +4,33 @@
 //
 // Versioned, integrity-checked persistence with a bounded decoder and atomic replacement.
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "engine_impl.hpp"
@@ -239,25 +259,34 @@ void encode_edge(const TopologyEdge& edge, RecordWriter& writer) {
     edge.lifecycle = static_cast<LifecycleState>(lifecycle);
 
     const bool has_support = reader.boolean();
-    const std::string support = reader.text(kMaxIdentifierBytes);
-    if (!reader.ok()) {
+    std::string support;
+    if (!decode_identifier(reader, support, kMaxIdentifierBytes)) {
         return false;
+    }
+    if (has_support && support.empty()) {
+        return reader.fail("edge.support");
     }
     if (has_support) {
         edge.supported_by = TopologyEdgeId::from_trusted(support);
     }
     const bool has_supersede = reader.boolean();
-    const std::string supersede = reader.text(kMaxIdentifierBytes);
-    if (!reader.ok()) {
+    std::string supersede;
+    if (!decode_identifier(reader, supersede, kMaxIdentifierBytes)) {
         return false;
+    }
+    if (has_supersede && supersede.empty()) {
+        return reader.fail("edge.supersede");
     }
     if (has_supersede) {
         edge.superseded_by = TopologyEdgeId::from_trusted(supersede);
     }
     const bool has_attachment = reader.boolean();
-    const std::string attachment = reader.text(kMaxIdentifierBytes);
-    if (!reader.ok()) {
+    std::string attachment;
+    if (!decode_identifier(reader, attachment, kMaxIdentifierBytes)) {
         return false;
+    }
+    if (has_attachment && attachment.empty()) {
+        return reader.fail("edge.attachment");
     }
     if (has_attachment) {
         edge.attachment = AttachmentId::from_trusted(attachment);
@@ -387,6 +416,9 @@ Status decode_state_payload(std::string_view payload, const Limits& limits, Grap
         if (node.id.empty() || node.entity_id.empty()) {
             return decode_failure("state.node_identity", {});
         }
+        if (state.find_node(node.id) == nullptr && state.find_node_by_entity(node.entity_id) != nullptr) {
+            return decode_failure("state.duplicate_entity", node.entity_id);
+        }
         if (!state.insert_node(node)) {
             return decode_failure("state.duplicate_node", node.id.to_string());
         }
@@ -404,7 +436,8 @@ Status decode_state_payload(std::string_view payload, const Limits& limits, Grap
         if (edge.id.empty() || edge.relationship_id.empty()) {
             return decode_failure("state.edge_identity", {});
         }
-        if (state.find_edge(edge.id) != nullptr) {
+        if (state.find_edge(edge.id) != nullptr ||
+            state.find_edge_by_key(make_edge_key(edge.relation, edge.from, edge.to, edge.domain)) != nullptr) {
             return decode_failure("state.duplicate_edge", edge.id.to_string());
         }
         if (state.find_edge_by_relationship(edge.relationship_id) != nullptr) {
@@ -491,7 +524,7 @@ Status decode_state_payload(std::string_view payload, const Limits& limits, Grap
     }
     for (std::uint64_t i = 0; i < boot_count; ++i) {
         std::string boot;
-        if (!decode_identifier(reader, boot, kMaxIdentifierBytes)) {
+        if (!decode_identifier(reader, boot, kMaxIdentifierBytes) || boot.empty()) {
             return decode_failure("state.boot", reader.error());
         }
         fenced_boots.push_back(boot);
@@ -555,34 +588,87 @@ namespace {
     return make_status(Outcome::Ok, "persistence.read");
 }
 
+/// Write the bytes and wait until they are on the device: a rename that survives a power
+/// failure must never point to content that did not.
+[[nodiscard]] bool write_durably(const std::filesystem::path& path, const std::string& bytes) {
+#if defined(_WIN32)
+    std::FILE* file = nullptr;
+    if (_wfopen_s(&file, path.c_str(), L"wb") != 0) {
+        file = nullptr;
+    }
+#else
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+#endif
+    if (file == nullptr) {
+        return false;
+    }
+    bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    ok = std::fflush(file) == 0 && ok;
+#if defined(_WIN32)
+    ok = ok && _commit(_fileno(file)) == 0;
+#else
+    ok = ok && ::fsync(::fileno(file)) == 0;
+#endif
+    return std::fclose(file) == 0 && ok;
+}
+
+/// Replace `target` with `temporary` in one step.
+[[nodiscard]] bool replace_durably(const std::filesystem::path& temporary,
+                                   const std::filesystem::path& target, std::string& detail) {
+#if defined(_WIN32)
+    // Another program may hold the target open for a moment, a virus scanner for example.
+    constexpr int kAttempts = 40;
+    for (int attempt = 1;; ++attempt) {
+        if (::MoveFileExW(temporary.c_str(), target.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            return true;
+        }
+        const DWORD error = ::GetLastError();
+        const bool transient = error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+                               error == ERROR_LOCK_VIOLATION;
+        if (!transient || attempt == kAttempts) {
+            detail = std::system_category().message(static_cast<int>(error));
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(attempt < 10 ? attempt : 10));
+    }
+#else
+    if (::rename(temporary.c_str(), target.c_str()) != 0) {
+        detail = std::generic_category().message(errno);
+        return false;
+    }
+    // The new name is durable once the directory that holds it is.
+    const std::filesystem::path parent = target.parent_path();
+    const int directory = ::open(parent.empty() ? "." : parent.c_str(), O_RDONLY | O_CLOEXEC);
+    if (directory < 0) {
+        detail = std::generic_category().message(errno);
+        return false;
+    }
+    const bool synced = ::fsync(directory) == 0 || errno == EINVAL;
+    if (!synced) {
+        detail = std::generic_category().message(errno);
+    }
+    ::close(directory);
+    return synced;
+#endif
+}
+
 [[nodiscard]] Status write_file_atomic(const std::string& path, const std::string& bytes) {
-    std::error_code error;
     const std::filesystem::path target(path);
     std::filesystem::path temporary = target;
     temporary += ".tmp";
-    {
-        std::ofstream stream(temporary, std::ios::binary | std::ios::trunc);
-        if (!stream) {
-            Status status = make_status(Outcome::PersistenceIoFailure, "persistence.open_failed");
-            status.with("path", temporary.string());
-            return status;
-        }
-        stream.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-        stream.flush();
-        if (!stream) {
-            Status status = make_status(Outcome::PersistenceIoFailure, "persistence.write_failed");
-            status.with("path", temporary.string());
-            stream.close();
-            std::filesystem::remove(temporary, error);
-            return status;
-        }
+    std::error_code cleanup;
+    if (!write_durably(temporary, bytes)) {
+        Status status = make_status(Outcome::PersistenceIoFailure, "persistence.write_failed");
+        status.with("path", temporary.string());
+        std::filesystem::remove(temporary, cleanup);
+        return status;
     }
-    std::filesystem::rename(temporary, target, error);
-    if (error) {
+    std::string detail;
+    if (!replace_durably(temporary, target, detail)) {
         Status status = make_status(Outcome::PersistenceIoFailure, "persistence.rename_failed");
         status.with("path", path);
-        status.with("detail", error.message());
-        std::error_code cleanup;
+        status.with("detail", detail);
         std::filesystem::remove(temporary, cleanup);
         return status;
     }
@@ -649,9 +735,53 @@ Status inspect_persistence_file(const std::string& path, PersistenceHeaderInfo& 
     return make_status(Outcome::Ok, "container.ok");
 }
 
+namespace {
+
+/// Every scope that a node, a relationship or another scope names has a definition.
+[[nodiscard]] Status check_domain_references(const internal::GraphState& state) {
+    for (const auto& entry : state.domain_definitions) {
+        // The parents of a domain exist and never lead back to it.
+        std::unordered_set<TopologyDomainId> chain{entry.first};
+        for (TopologyDomainId parent = entry.second.parent; !parent.empty();) {
+            const auto parent_it = state.domain_definitions.find(parent);
+            if (parent_it == state.domain_definitions.end()) {
+                return decode_failure("state.domain_parent_unknown", entry.first.to_string());
+            }
+            if (!chain.insert(parent).second) {
+                return decode_failure("state.domain_parent_cycle", entry.first.to_string());
+            }
+            parent = parent_it->second.parent;
+        }
+    }
+    const auto domain_known = [&state](const TopologyDomainId& id) {
+        return state.domain_definitions.find(id) != state.domain_definitions.end();
+    };
+    for (const auto& entry : state.nodes) {
+        if (!domain_known(entry.second.domain)) {
+            return decode_failure("state.node_domain_unknown", entry.first.to_string());
+        }
+    }
+    for (const auto& entry : state.edges) {
+        if (!domain_known(entry.second.domain) ||
+            (!entry.second.secondary_domain.empty() && !domain_known(entry.second.secondary_domain))) {
+            return decode_failure("state.edge_domain_unknown", entry.first.to_string());
+        }
+    }
+    return make_status(Outcome::Ok, "state.domains_known");
+}
+
+}  // namespace
+
 // ---------------------------------------------------------------------------
 // Engine persistence
 // ---------------------------------------------------------------------------
+
+Status TopologyEngine::Impl::persist_change_locked() const {
+    if (options.persistence_mode != PersistenceMode::Immediate) {
+        return make_status(Outcome::Ok, "persistence.manual");
+    }
+    return persist_locked();
+}
 
 Status TopologyEngine::Impl::persist_locked() const {
     if (options.persistence_path.empty()) {
@@ -661,10 +791,31 @@ Status TopologyEngine::Impl::persist_locked() const {
 }
 
 Status TopologyEngine::Impl::persist_to_locked(const std::string& path) const {
+    if (image_unrecovered && path == options.persistence_path) {
+        Status status = make_status(Outcome::PersistenceCorruption, "persistence.image_not_recovered");
+        status.with("path", path);
+        return status;
+    }
+    // What the decoder would refuse must not replace an image that can be read.
+    const auto too_large = [](const char* what) {
+        Status status = make_status(Outcome::ResourceLimit, "persistence.image_too_large");
+        status.with("limit", what);
+        return status;
+    };
+    if (graph.nodes.size() > std::min(limits.max_nodes, limits.max_persistence_records) ||
+        graph.edges.size() > std::min(limits.max_edges, limits.max_persistence_records) ||
+        graph.domain_definitions.size() > limits.max_persistence_records ||
+        graph.cross_domain_rules.size() > limits.max_persistence_records ||
+        fenced_boots.size() > limits.max_persistence_records) {
+        return too_large("max_persistence_records");
+    }
     RecordWriter writer(1U << 16);
     internal::encode_state_payload(graph, coordinator_epoch,
                                    std::vector<std::string>(fenced_boots.begin(), fenced_boots.end()),
                                    writer);
+    if (writer.data().size() > limits.max_persistence_bytes) {
+        return too_large("max_persistence_bytes");
+    }
     const std::string container = encode_container(writer.data());
     std::lock_guard<std::mutex> lock(persistence_mutex);
     return write_file_atomic(path, container);
@@ -683,7 +834,15 @@ Status TopologyEngine::save_to(const std::string& path) const {
 LoadReport TopologyEngine::load_from(const std::string& path) {
     LoadReport report;
     std::error_code exists_error;
-    if (!std::filesystem::exists(path, exists_error)) {
+    const bool exists = std::filesystem::exists(path, exists_error);
+    if (exists_error) {
+        // Not being able to look is not the same as there being nothing.
+        report.status = make_status(Outcome::PersistenceIoFailure, "persistence.stat_failed");
+        report.status.with("path", path);
+        report.status.with("detail", exists_error.message());
+        return report;
+    }
+    if (!exists) {
         report.status = make_status(Outcome::Ok, "persistence.absent");
         return report;
     }
@@ -746,9 +905,10 @@ LoadReport TopologyEngine::load_from(const std::string& path) {
         return report;
     }
 
-    // Containment and dependency acyclicity encoded on disk must not be trusted.
+    // Containment and dependency acyclicity encoded on disk must not be trusted. The registry
+    // may have moved on since the image was written; the nodes concerned are marked below.
     const ValidationReport validation =
-        internal::validate_graph(recovered, impl_->directory.get(), SnapshotScope::all());
+        internal::validate_graph(recovered, nullptr, SnapshotScope::all());
     if (!validation.valid) {
         Status status = make_status(Outcome::PersistenceCorruption, "state.invariant_violation");
         status.with("issues", std::to_string(validation.issues.size()));
@@ -759,9 +919,14 @@ LoadReport TopologyEngine::load_from(const std::string& path) {
         return report;
     }
 
+    const Status domains = check_domain_references(recovered);
+    if (domains.outcome() != Outcome::Ok) {
+        report.status = domains;
+        return report;
+    }
+
     std::unique_lock authority_lock(impl_->authority_mutex);
     std::unique_lock state_lock(impl_->state_mutex);
-
     // Conservative recovery: durable structure survives, live authority does not.
     impl_->publishers.clear();
     impl_->attempts = internal::AttemptLedger{};
@@ -830,7 +995,15 @@ LoadReport TopologyEngine::load_from(const std::string& path) {
         }
         const auto record = impl_->directory->lookup(stored->entity_id);
         if (record.has_value() && !record->retired && !record->superseded &&
+            record->entity_class == stored->entity_class &&
             record->generation == stored->entity_generation) {
+            continue;
+        }
+        if (stored->lifecycle != LifecycleState::Current) {
+            // A retired node stays retired.
+            if (stored->lifecycle == LifecycleState::RevalidationRequired) {
+                ++report.revalidation_required_nodes;
+            }
             continue;
         }
         static_cast<void>(recovered.mutate_node(node_id, [](TopologyNode& node) {
@@ -851,6 +1024,16 @@ LoadReport TopologyEngine::load_from(const std::string& path) {
     report.generation = impl_->graph.generation;
     report.coordinator_epoch = impl_->coordinator_epoch;
     report.revalidation_required_edges = demoted_edges;
+    if (path == impl_->options.persistence_path) {
+        impl_->image_unrecovered = false;
+        // The epoch this incarnation runs under is taken for good: the next start must not
+        // hand it out again.
+        const Status persisted = impl_->persist_change_locked();
+        if (persisted.outcome() != Outcome::Ok) {
+            report.status = persisted;
+            return report;
+        }
+    }
     report.status = make_status(Outcome::Committed, "persistence.recovered");
     report.status.with("generation", report.generation.to_string());
     report.status.with("coordinator_epoch", report.coordinator_epoch.to_string());

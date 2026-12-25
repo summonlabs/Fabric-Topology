@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -22,12 +23,22 @@
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 
 namespace fabric_topology::runtime {
 
 namespace {
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+#else
+using NativeSocket = int;
+#endif
+
 
 [[nodiscard]] int native_last_error() noexcept {
 #ifdef _WIN32
@@ -58,18 +69,35 @@ namespace {
 #ifdef _WIN32
     return ::send(static_cast<SOCKET>(handle), buffer, length, 0);
 #else
+    // A peer that closed the connection is an error here, not a signal that ends the process.
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
     return static_cast<int>(
-        ::send(static_cast<int>(handle), buffer, static_cast<std::size_t>(length), 0));
+        ::send(static_cast<int>(handle), buffer, static_cast<std::size_t>(length), flags));
 #endif
 }
 
-[[nodiscard]] int native_close_listen(std::intptr_t handle) noexcept {
+/// Wait until the socket is ready. Returns 1 when it is, 0 after `milliseconds`, -1 on error.
+/// poll has no limit on the value of a descriptor, select does.
+[[nodiscard]] int wait_ready(std::intptr_t handle, bool for_write, int milliseconds) noexcept {
 #ifdef _WIN32
-    return ::closesocket(static_cast<SOCKET>(handle));
+    WSAPOLLFD entry{};
+    entry.fd = static_cast<NativeSocket>(handle);
+    entry.events = for_write ? POLLWRNORM : POLLRDNORM;
+    return ::WSAPoll(&entry, 1, milliseconds);
 #else
-    return ::close(static_cast<int>(handle));
+    pollfd entry{};
+    entry.fd = static_cast<NativeSocket>(handle);
+    entry.events = for_write ? POLLOUT : POLLIN;
+    return ::poll(&entry, 1, milliseconds);
 #endif
 }
+
+/// A peer that takes nothing for this long is gone. Every byte it takes starts the wait anew.
+constexpr std::chrono::seconds kSendStallLimit{30};
 
 constexpr std::size_t kChunkBytes = 16384;
 
@@ -137,28 +165,32 @@ bool FrameTransport::listen(const std::string& bind_address, std::uint16_t port,
         ::freeaddrinfo(results);
         return false;
     }
-    if (::bind(static_cast<int>(socket.native()), results->ai_addr,
-               static_cast<int>(results->ai_addrlen)) != 0) {
+    if (::bind(static_cast<NativeSocket>(socket.native()), results->ai_addr,
+               static_cast<socklen_t>(results->ai_addrlen)) != 0) {
         error = "transport.bind_failed: " + last_socket_error();
         ::freeaddrinfo(results);
         return false;
     }
-    if (::listen(static_cast<int>(socket.native()), static_cast<int>(limits_.max_sessions)) != 0) {
+    if (::listen(static_cast<NativeSocket>(socket.native()), static_cast<int>(limits_.max_sessions)) != 0) {
         error = "transport.listen_failed: " + last_socket_error();
         ::freeaddrinfo(results);
         return false;
     }
 
     sockaddr_storage address{};
-    int address_length = static_cast<int>(sizeof(address));
-    if (::getsockname(static_cast<int>(socket.native()), reinterpret_cast<sockaddr*>(&address),
+    socklen_t address_length = static_cast<socklen_t>(sizeof(address));
+    if (::getsockname(static_cast<NativeSocket>(socket.native()), reinterpret_cast<sockaddr*>(&address),
                       &address_length) == 0 &&
         address.ss_family == AF_INET) {
         const auto* inet = reinterpret_cast<const sockaddr_in*>(&address);
         local_port_ = ntohs(inet->sin_port);
     }
     ::freeaddrinfo(results);
+    if (!socket.set_nonblocking(error)) {
+        return false;
+    }
     socket_ = std::move(socket);
+    stop_.store(false);
     peer_ = "listener:" + std::to_string(local_port_);
     return true;
 }
@@ -188,8 +220,8 @@ bool FrameTransport::connect_to(const std::string& host, std::uint16_t port, std
         error = "transport.socket_failed: " + last_socket_error();
         return false;
     }
-    if (::connect(static_cast<int>(socket.native()), results->ai_addr,
-                  static_cast<int>(results->ai_addrlen)) != 0) {
+    if (::connect(static_cast<NativeSocket>(socket.native()), results->ai_addr,
+                  static_cast<socklen_t>(results->ai_addrlen)) != 0) {
         error = "transport.connect_failed: " + last_socket_error();
         ::freeaddrinfo(results);
         return false;
@@ -200,14 +232,19 @@ bool FrameTransport::connect_to(const std::string& host, std::uint16_t port, std
     static_cast<void>(socket.set_tcp_nodelay(option_error));
 
     sockaddr_storage address{};
-    int address_length = static_cast<int>(sizeof(address));
-    if (::getsockname(static_cast<int>(socket.native()), reinterpret_cast<sockaddr*>(&address),
+    socklen_t address_length = static_cast<socklen_t>(sizeof(address));
+    if (::getsockname(static_cast<NativeSocket>(socket.native()), reinterpret_cast<sockaddr*>(&address),
                       &address_length) == 0 &&
         address.ss_family == AF_INET) {
         const auto* inet = reinterpret_cast<const sockaddr_in*>(&address);
         local_port_ = ntohs(inet->sin_port);
     }
+    if (!socket.set_nonblocking(error)) {
+        return false;
+    }
     socket_ = std::move(socket);
+    buffer_.clear();
+    stop_.store(false);
     peer_ = host + ":" + port_text;
     return true;
 }
@@ -220,14 +257,7 @@ std::optional<FrameTransport> FrameTransport::accept_client(std::string& error, 
         return std::nullopt;
     }
 
-    fd_set read_set;
-    FD_ZERO(&read_set);
-    FD_SET(static_cast<int>(socket_.native()), &read_set);
-    timeval timeout{};
-    timeout.tv_sec = poll_interval_ms_ / 1000;
-    timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>((poll_interval_ms_ % 1000) * 1000);
-    const int ready =
-        ::select(static_cast<int>(socket_.native()) + 1, &read_set, nullptr, nullptr, &timeout);
+    const int ready = wait_ready(socket_.native(), false, poll_interval_ms_);
     if (ready == 0) {
         timed_out = true;
         return std::nullopt;
@@ -243,11 +273,18 @@ std::optional<FrameTransport> FrameTransport::accept_client(std::string& error, 
     }
 
     sockaddr_storage address{};
-    int address_length = static_cast<int>(sizeof(address));
+    socklen_t address_length = static_cast<socklen_t>(sizeof(address));
     Socket client(static_cast<std::intptr_t>(::accept(
-        static_cast<int>(socket_.native()), reinterpret_cast<sockaddr*>(&address), &address_length)));
+        static_cast<NativeSocket>(socket_.native()), reinterpret_cast<sockaddr*>(&address), &address_length)));
     if (!client.valid()) {
+        if (is_would_block(native_last_error())) {
+            timed_out = true;  // the peer went away again before it was accepted
+            return std::nullopt;
+        }
         error = "transport.accept_failed: " + last_socket_error();
+        return std::nullopt;
+    }
+    if (!client.set_nonblocking(error)) {
         return std::nullopt;
     }
 
@@ -289,20 +326,35 @@ bool FrameTransport::send(MessageType type, std::uint32_t flags, std::string_vie
     header.payload_crc32 = crc32(payload);
 
     const std::string frame = encode_frame(header, payload);
+    // Once a part of a frame may be missing, nothing that follows can be understood: a send
+    // that fails ends the connection.
+    const auto fail = [&](std::string reason) {
+        error = std::move(reason);
+        stop_.store(true);
+        return false;
+    };
     std::size_t offset = 0;
+    auto last_progress = std::chrono::steady_clock::now();
     while (offset < frame.size()) {
         const int remaining =
             static_cast<int>((std::min)(frame.size() - offset, static_cast<std::size_t>(kChunkBytes)));
         const int written = native_send(socket_.native(), frame.data() + offset, remaining);
         if (written <= 0) {
             const int code = native_last_error();
-            if (is_would_block(code)) {
+            if (written < 0 && is_would_block(code)) {
+                if (stop_.load()) {
+                    return fail("transport.stopped");
+                }
+                if (std::chrono::steady_clock::now() - last_progress >= kSendStallLimit) {
+                    return fail("transport.send_stalled");
+                }
+                static_cast<void>(wait_ready(socket_.native(), true, poll_interval_ms_));
                 continue;
             }
-            error = "transport.send_failed: " + last_socket_error();
-            return false;
+            return fail("transport.send_failed: " + last_socket_error());
         }
         offset += static_cast<std::size_t>(written);
+        last_progress = std::chrono::steady_clock::now();
     }
     send_sequence_ = header.sequence;
     return true;
@@ -317,14 +369,7 @@ ReceiveOutcome FrameTransport::pump(std::string& error, bool& readable) {
     if (stop_.load()) {
         return ReceiveOutcome::Closed;
     }
-    fd_set read_set;
-    FD_ZERO(&read_set);
-    FD_SET(static_cast<int>(socket_.native()), &read_set);
-    timeval timeout{};
-    timeout.tv_sec = poll_interval_ms_ / 1000;
-    timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>((poll_interval_ms_ % 1000) * 1000);
-    const int ready =
-        ::select(static_cast<int>(socket_.native()) + 1, &read_set, nullptr, nullptr, &timeout);
+    const int ready = wait_ready(socket_.native(), false, poll_interval_ms_);
     if (ready == 0) {
         return ReceiveOutcome::Idle;
     }

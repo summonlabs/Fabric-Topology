@@ -1,6 +1,7 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+find_dependency(Threads)
 
 set(FabricTopology_VERSION "@PROJECT_VERSION@")
 set(FABRIC_TOPOLOGY_VERSION "@PROJECT_VERSION@")

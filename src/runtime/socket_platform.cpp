@@ -18,12 +18,20 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
 namespace fabric_topology::runtime {
 
 namespace {
+
+#ifdef _WIN32
+using NativeSocket = SOCKET;
+#else
+using NativeSocket = int;
+#endif
+
 
 std::atomic<int> g_initialization_count{0};
 std::mutex g_initialization_mutex;
@@ -44,9 +52,9 @@ std::mutex g_initialization_mutex;
 
 [[nodiscard]] int close_native(std::intptr_t handle) noexcept {
 #ifdef _WIN32
-    return ::closesocket(static_cast<SOCKET>(handle));
+    return ::closesocket(static_cast<NativeSocket>(handle));
 #else
-    return ::close(static_cast<int>(handle));
+    return ::close(static_cast<NativeSocket>(handle));
 #endif
 }
 
@@ -156,7 +164,7 @@ bool Socket::set_reuse_address(std::string& error) const {
 #else
     const int option = static_cast<int>(SO_REUSEADDR);
 #endif
-    if (::setsockopt(static_cast<int>(handle_), SOL_SOCKET,
+    if (::setsockopt(static_cast<NativeSocket>(handle_), SOL_SOCKET,
                      option, reinterpret_cast<const char*>(&one),
                      static_cast<int>(sizeof(one))) != 0) {
         error = last_socket_error();
@@ -172,7 +180,7 @@ bool Socket::set_receive_timeout_ms(int milliseconds, std::string& error) const 
     }
 #ifdef _WIN32
     const DWORD value = static_cast<DWORD>(milliseconds);
-    if (::setsockopt(static_cast<SOCKET>(handle_), SOL_SOCKET, SO_RCVTIMEO,
+    if (::setsockopt(static_cast<NativeSocket>(handle_), SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&value), static_cast<int>(sizeof(value))) != 0) {
         error = last_socket_error();
         return false;
@@ -181,7 +189,7 @@ bool Socket::set_receive_timeout_ms(int milliseconds, std::string& error) const 
     timeval value{};
     value.tv_sec = milliseconds / 1000;
     value.tv_usec = (milliseconds % 1000) * 1000;
-    if (::setsockopt(static_cast<int>(handle_), SOL_SOCKET, SO_RCVTIMEO,
+    if (::setsockopt(static_cast<NativeSocket>(handle_), SOL_SOCKET, SO_RCVTIMEO,
                      reinterpret_cast<const char*>(&value), static_cast<int>(sizeof(value))) != 0) {
         error = last_socket_error();
         return false;
@@ -196,12 +204,31 @@ bool Socket::set_tcp_nodelay(std::string& error) const {
         return false;
     }
     const int one = 1;
-    if (::setsockopt(static_cast<int>(handle_), IPPROTO_TCP, TCP_NODELAY,
+    if (::setsockopt(static_cast<NativeSocket>(handle_), IPPROTO_TCP, TCP_NODELAY,
                      reinterpret_cast<const char*>(&one), static_cast<int>(sizeof(one))) != 0) {
         error = last_socket_error();
         return false;
     }
     return true;
+}
+
+bool Socket::set_nonblocking(std::string& error) const {
+    if (!valid()) {
+        error = "socket.invalid";
+        return false;
+    }
+#ifdef _WIN32
+    u_long enabled = 1;
+    const bool ok = ::ioctlsocket(static_cast<NativeSocket>(handle_), static_cast<long>(FIONBIO), &enabled) == 0;
+#else
+    const int flags = ::fcntl(static_cast<NativeSocket>(handle_), F_GETFL, 0);
+    const bool ok =
+        flags >= 0 && ::fcntl(static_cast<NativeSocket>(handle_), F_SETFL, flags | O_NONBLOCK) == 0;
+#endif
+    if (!ok) {
+        error = last_socket_error();
+    }
+    return ok;
 }
 
 }  // namespace fabric_topology::runtime

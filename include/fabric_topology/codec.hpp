@@ -75,7 +75,6 @@ private:
     std::string_view data_;
     std::size_t offset_ = 0;
     bool ok_ = true;
-    const Limits* limits_ = nullptr;
     std::string error_;
 };
 

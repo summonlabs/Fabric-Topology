@@ -44,6 +44,8 @@ public:
     [[nodiscard]] bool set_reuse_address(std::string& error) const;
     [[nodiscard]] bool set_receive_timeout_ms(int milliseconds, std::string& error) const;
     [[nodiscard]] bool set_tcp_nodelay(std::string& error) const;
+    /// Reads and writes return at once; the caller waits for readiness itself.
+    [[nodiscard]] bool set_nonblocking(std::string& error) const;
 
 private:
     std::intptr_t handle_ = kInvalidSocketHandle;

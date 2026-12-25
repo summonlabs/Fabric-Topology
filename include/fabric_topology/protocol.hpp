@@ -109,8 +109,6 @@ struct PublishMessage {
 
 struct PublishResultMessage {
     PublicationResult result;
-
-    friend bool operator==(const PublishResultMessage&, const PublishResultMessage&) = default;
 };
 
 struct HeartbeatMessage {

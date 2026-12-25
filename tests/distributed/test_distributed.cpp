@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "fabric_topology/fabric_topology.hpp"
@@ -627,6 +628,54 @@ FT_TEST(distributed, a_second_listener_cannot_take_a_listening_port) {
     FT_CHECK(!second.listen("127.0.0.1", port, second_error));
     second.close();
     first.close();
+}
+
+FT_TEST(distributed, tools_refuse_numbers_they_cannot_use) {
+    const std::vector<std::pair<const char*, std::vector<std::string>>> calls = {
+        {FT_COORDINATOR_EXE, {"--port", "abc"}},
+        {FT_COORDINATOR_EXE, {"--port", "70000"}},
+        {FT_COORDINATOR_EXE, {"--max-sessions", "-1"}},
+        {FT_COORDINATOR_EXE, {"--state"}},
+        {FT_PUBLISHER_EXE, {"--port", "12x"}},
+        {FT_CLI_EXE, {"query", "--port", "65536", "--name", "epoch"}},
+    };
+    for (const auto& call : calls) {
+        ChildProcess tool;
+        FT_CHECK(tool.start(call.first, call.second));
+        tool.wait_for_exit();
+        FT_CHECK_EQ(tool.last_exit_code(), DWORD{2});
+    }
+}
+
+FT_TEST(distributed, a_damaged_image_is_left_alone) {
+    const TempDirectory temp("damaged");
+    const std::string state = temp.file("state.ftstate");
+    const std::string damaged(500, 'x');
+    {
+        std::ofstream stream(state, std::ios::binary);
+        stream << damaged;
+    }
+    ChildProcess coordinator;
+    FT_CHECK(coordinator.start(FT_COORDINATOR_EXE, {"--state", state, "--exit-after-seconds", "0.5"}));
+    coordinator.wait_for_exit();
+    FT_CHECK_EQ(coordinator.last_exit_code(), DWORD{1});
+    std::ifstream stream(state, std::ios::binary);
+    std::string line;
+    std::getline(stream, line);
+    FT_CHECK(line == damaged);
+}
+
+FT_TEST(distributed, the_inspector_reads_an_image) {
+    const TempDirectory temp("inspector");
+    const std::string state = temp.file("state.ftstate");
+    ChildProcess writer;
+    FT_CHECK(writer.start(FT_CLI_EXE, {"synthetic", "--scenario", "single_switch", "--out", state}));
+    writer.wait_for_exit();
+    FT_CHECK_EQ(writer.last_exit_code(), DWORD{0});
+    ChildProcess reader;
+    FT_CHECK(reader.start(FT_CLI_EXE, {"nodes", "--state", state}));
+    reader.wait_for_exit();
+    FT_CHECK_EQ(reader.last_exit_code(), DWORD{0});
 }
 
 #endif  // _WIN32

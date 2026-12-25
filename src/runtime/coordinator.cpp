@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -51,6 +52,12 @@ namespace {
     return out;
 }
 
+/// A message is the whole payload. Bytes behind it mean that the peer meant something else.
+template <class Message>
+[[nodiscard]] bool decode_whole(RecordReader& reader, Message& message) {
+    return decode_message(reader, message) && (reader.at_end() || reader.fail("message.trailing_bytes"));
+}
+
 [[nodiscard]] Status send_error(FrameTransport& transport, Outcome outcome, const char* code,
                                 const std::string& detail) {
     ErrorReportMessage message;
@@ -79,21 +86,32 @@ struct TopologyCoordinator::Session {
     std::atomic<bool> stop{false};
     std::atomic<bool> finished{false};
     std::string peer;
+    /// Guards the fields below against session_descriptions(). Only the session thread writes.
+    mutable std::mutex mutex;
     PublisherId publisher;
     WorkerBootId worker_boot;
     std::string process_label;
     bool registered = false;
     bool observer = false;
     bool fenced = false;
-    std::uint64_t frames = 0;
-    std::uint64_t publications = 0;
     std::string end_reason;
+    std::atomic<std::uint64_t> frames{0};
+    std::atomic<std::uint64_t> publications{0};
+
+    void end(std::string reason) {
+        std::lock_guard<std::mutex> lock(mutex);
+        end_reason = std::move(reason);
+    }
 };
 
 TopologyCoordinator::TopologyCoordinator(CoordinatorOptions options)
     : options_(std::move(options)),
-      engine_(std::make_unique<TopologyEngine>(options_.engine)),
-      listener_(std::make_shared<Listener>()) {}
+      listener_(std::make_shared<Listener>()) {
+    // A coordinator with a durable image continues from it.
+    LoadReport report;
+    engine_ = TopologyEngine::open(options_.engine, report);
+    recovery_ = report.status;
+}
 
 TopologyCoordinator::TopologyCoordinator(std::unique_ptr<TopologyEngine> engine, CoordinatorOptions options)
     : options_(std::move(options)),
@@ -171,6 +189,7 @@ std::vector<std::string> TopologyCoordinator::session_descriptions() const {
     std::vector<std::string> result;
     result.reserve(sessions_.size());
     for (const std::shared_ptr<Session>& session : sessions_) {
+        std::lock_guard<std::mutex> session_lock(session->mutex);
         std::string text = "peer=";
         text += session->peer;
         text += " publisher=";
@@ -226,9 +245,15 @@ std::string TopologyCoordinator::statistics() const {
 }
 
 Status TopologyCoordinator::start() {
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
     if (running_.load()) {
         return make_status(Outcome::Idempotent, "coordinator.already_running");
     }
+    if (!recovery_.code().empty() && !outcome_is_success(recovery_.outcome())) {
+        return recovery_;
+    }
+    // A peer may have asked for the shutdown: what it left behind ends first.
+    stop_locked();
     const Status configured = configure_authority();
     if (configured.outcome() != Outcome::Ok) {
         return configured;
@@ -244,13 +269,37 @@ Status TopologyCoordinator::start() {
     listener_->transport.set_poll_interval_ms(options_.poll_interval_ms);
     listener_->stop.store(false);
     running_.store(true);
-    listener_->thread = std::thread([this] { accept_loop(); });
+    try {
+        listener_->thread = std::thread([this] { accept_loop(); });
+    } catch (const std::system_error& failure) {
+        stop_.store(true);
+        running_.store(false);
+        listener_->transport.close();
+        Status status = make_status(Outcome::InternalError, "coordinator.thread_failed");
+        status.with("detail", failure.what());
+        return status;
+    }
 
     Status status = make_status(Outcome::Committed, "coordinator.started");
     status.with("port", std::to_string(port()));
     status.with("coordinator_epoch", engine_->coordinator_epoch().to_string());
     status.with("topology_generation", engine_->generation().to_string());
     return status;
+}
+
+void TopologyCoordinator::reap_finished_sessions_locked() {
+    for (auto it = sessions_.begin();
+         it != sessions_.end() && sessions_.size() >= options_.max_sessions;) {
+        if (!(*it)->finished.load()) {
+            ++it;
+            continue;
+        }
+        // Raising the flag is the last thing a session does, so this waits for nothing else.
+        if ((*it)->thread.joinable()) {
+            (*it)->thread.join();
+        }
+        it = sessions_.erase(it);
+    }
 }
 
 void TopologyCoordinator::accept_loop() {
@@ -262,9 +311,9 @@ void TopologyCoordinator::accept_loop() {
             if (timed_out) {
                 continue;
             }
-            if (!error.empty()) {
-                break;
-            }
+            // One connection that cannot be accepted, or a moment without descriptors, is no
+            // reason to stop listening.
+            std::this_thread::sleep_for(std::chrono::milliseconds(options_.poll_interval_ms));
             continue;
         }
 
@@ -275,6 +324,7 @@ void TopologyCoordinator::accept_loop() {
 
         {
             std::lock_guard<std::mutex> lock(sessions_mutex_);
+            reap_finished_sessions_locked();
             if (sessions_.size() >= options_.max_sessions) {
                 ++rejected_sessions_;
                 std::string send_error_text;
@@ -292,8 +342,14 @@ void TopologyCoordinator::accept_loop() {
                 continue;
             }
             sessions_.push_back(session);
+            try {
+                session->thread = std::thread([this, session] { run_session(session); });
+            } catch (const std::system_error&) {
+                sessions_.pop_back();
+                ++rejected_sessions_;
+                continue;
+            }
             ++accepted_sessions_;
-            session->thread = std::thread([this, session] { run_session(session); });
         }
     }
 }
@@ -313,14 +369,14 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
             if (frame.header.type != MessageType::Hello) {
                 static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.hello_expected",
                            to_string(frame.header.type)));
-                session->end_reason = "hello_expected";
+                session->end("hello_expected");
                 break;
             }
             RecordReader reader(frame.payload, options_.engine.limits);
-            if (!decode_message(reader, hello)) {
+            if (!decode_whole(reader, hello)) {
                 static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.hello_malformed",
                            reader.error()));
-                session->end_reason = "hello_malformed";
+                session->end("hello_malformed");
                 break;
             }
             handshake_ok = true;
@@ -328,25 +384,28 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
         }
         if (outcome == ReceiveOutcome::Idle) {
             if (stop_.load()) {
-                session->end_reason = "coordinator_stopping";
+                session->end("coordinator_stopping");
                 break;
             }
             if (std::chrono::steady_clock::now() >= handshake_deadline) {
                 static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.handshake_timeout", {}));
-                session->end_reason = "handshake_timeout";
+                session->end("handshake_timeout");
                 break;
             }
             continue;
         }
-        session->end_reason = (outcome == ReceiveOutcome::Closed) ? "peer_closed" : "receive_error";
+        session->end((outcome == ReceiveOutcome::Closed) ? "peer_closed" : "receive_error");
         break;
     }
 
     if (handshake_ok) {
-        session->publisher = hello.publisher;
-        session->worker_boot = hello.worker_boot;
-        session->process_label = hello.process_label;
-        session->observer = hello.observer;
+        {
+            std::lock_guard<std::mutex> lock(session->mutex);
+            session->publisher = hello.publisher;
+            session->worker_boot = hello.worker_boot;
+            session->process_label = hello.process_label;
+            session->observer = hello.observer;
+        }
 
         WelcomeMessage welcome;
         welcome.coordinator_epoch = engine_->coordinator_epoch();
@@ -365,12 +424,12 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
             welcome.reason.with("claimed_epoch", hello.coordinator_epoch.to_string());
             welcome.reason.with("current_epoch", engine_->coordinator_epoch().to_string());
             ++rejected_sessions_;
-            session->end_reason = "epoch_stale";
+            session->end("epoch_stale");
         } else if (!token_ok) {
             welcome.accepted = false;
             welcome.reason.set_outcome(Outcome::StaleAuthority).set_code("coordinator.token_rejected");
             ++rejected_sessions_;
-            session->end_reason = "token_rejected";
+            session->end("token_rejected");
         } else if (session->observer) {
             welcome.accepted = true;
             welcome.reason.set_outcome(Outcome::Ok).set_code("coordinator.observer_attached");
@@ -393,12 +452,15 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
             registration.reason = hello.process_label;
             const Status registered = engine_->register_publisher(registration);
             welcome.accepted = outcome_is_success(registered.outcome());
-            welcome.granted = hello.requested_grants;
+            if (welcome.accepted) {
+                welcome.granted = registration.grants;
+            }
             welcome.reason = registered;
             if (!welcome.accepted) {
                 ++rejected_sessions_;
-                session->end_reason = "registration_rejected";
+                session->end("registration_rejected");
             } else {
+                std::lock_guard<std::mutex> lock(session->mutex);
                 session->registered = true;
             }
         }
@@ -407,7 +469,7 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
         encode_message(welcome, writer);
         std::string error;
         if (!transport.send(MessageType::Welcome, 0, writer.data(), error)) {
-            session->end_reason = "welcome_send_failed";
+            session->end("welcome_send_failed");
         } else if (!welcome.accepted) {
             // Rejected peers are disconnected immediately.
         } else {
@@ -417,17 +479,17 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
                 const ReceiveOutcome outcome = transport.receive(frame, receive_error);
                 if (outcome == ReceiveOutcome::Idle) {
                     if (stop_.load()) {
-                        session->end_reason = "coordinator_stopping";
+                        session->end("coordinator_stopping");
                         break;
                     }
                     continue;
                 }
                 if (outcome == ReceiveOutcome::Closed) {
-                    session->end_reason = "peer_closed";
+                    session->end("peer_closed");
                     break;
                 }
                 if (outcome == ReceiveOutcome::Error) {
-                    session->end_reason = receive_error.empty() ? "receive_error" : receive_error;
+                    session->end(receive_error.empty() ? "receive_error" : receive_error);
                     break;
                 }
                 ++session->frames;
@@ -436,8 +498,8 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 
                 if (type == MessageType::Heartbeat) {
                     HeartbeatMessage request;
-                    if (!decode_message(reader, request)) {
-                        session->end_reason = "heartbeat_malformed";
+                    if (!decode_whole(reader, request)) {
+                        session->end("heartbeat_malformed");
                         break;
                     }
                     HeartbeatMessage reply = request;
@@ -446,7 +508,7 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
                     encode_message(reply, heartbeat_writer);
                     std::string heartbeat_error;
                     if (!transport.send(MessageType::Heartbeat, 0, heartbeat_writer.data(), heartbeat_error)) {
-                        session->end_reason = "heartbeat_send_failed";
+                        session->end("heartbeat_send_failed");
                         break;
                     }
                     continue;
@@ -454,16 +516,16 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 
                 if (type == MessageType::Publish) {
                     PublishMessage request;
-                    if (!decode_message(reader, request)) {
+                    if (!decode_whole(reader, request)) {
                         static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.publish_malformed",
                                    reader.error()));
-                        session->end_reason = "publish_malformed";
+                        session->end("publish_malformed");
                         break;
                     }
                     if (session->observer) {
                         static_cast<void>(send_error(transport, Outcome::UnauthorizedScope,
                                    "coordinator.observer_cannot_publish", {}));
-                        session->end_reason = "observer_publish";
+                        session->end("observer_publish");
                         break;
                     }
                     // The coordinator binds authority to the session, never to what the client
@@ -483,9 +545,18 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 
                     RecordWriter result_writer(1024);
                     encode_message(result, result_writer);
+                    if (result_writer.data().size() > options_.engine.limits.max_frame_payload_bytes) {
+                        // The publication is committed. A list of changes that fits no frame must
+                        // not cost the publisher its session: the counts and the digest say it.
+                        result.result.status.with("diff_entries_omitted",
+                                                  std::to_string(result.result.diff.entries.size()));
+                        result.result.diff.entries.clear();
+                        result_writer = RecordWriter(1024);
+                        encode_message(result, result_writer);
+                    }
                     std::string result_error;
                     if (!transport.send(MessageType::PublishResult, 0, result_writer.data(), result_error)) {
-                        session->end_reason = "publish_result_send_failed";
+                        session->end("publish_result_send_failed");
                         break;
                     }
                     continue;
@@ -493,10 +564,10 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 
                 if (type == MessageType::Query) {
                     QueryMessage request;
-                    if (!decode_message(reader, request)) {
+                    if (!decode_whole(reader, request)) {
                         static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.query_malformed",
                                    reader.error()));
-                        session->end_reason = "query_malformed";
+                        session->end("query_malformed");
                         break;
                     }
                     QueryResultMessage response;
@@ -572,9 +643,17 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
                     }
                     RecordWriter response_writer(4096);
                     encode_message(response, response_writer);
+                    if (response_writer.data().size() > options_.engine.limits.max_frame_payload_bytes) {
+                        response.status = make_status(Outcome::ResourceLimit, "coordinator.query_result_too_large");
+                        response.status.with("query", request.query);
+                        response.status.with("bytes", std::to_string(response.text.size()));
+                        response.text.clear();
+                        response_writer = RecordWriter(4096);
+                        encode_message(response, response_writer);
+                    }
                     std::string response_error;
                     if (!transport.send(MessageType::QueryResult, 0, response_writer.data(), response_error)) {
-                        session->end_reason = "query_result_send_failed";
+                        session->end("query_result_send_failed");
                         break;
                     }
                     continue;
@@ -582,8 +661,8 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 
                 if (type == MessageType::ShutdownRequest) {
                     ShutdownRequestMessage request;
-                    if (!decode_message(reader, request)) {
-                        session->end_reason = "shutdown_malformed";
+                    if (!decode_whole(reader, request)) {
+                        session->end("shutdown_malformed");
                         break;
                     }
                     GoodbyeMessage goodbye;
@@ -596,21 +675,22 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
                     // The stop flag is raised here, but the join happens on the owning thread:
                     // a session thread never tears down the coordinator it runs inside.
                     stop_.store(true);
+                    running_.store(false);
                     listener_->transport.request_stop();
-                    session->end_reason = "shutdown_requested";
+                    session->end("shutdown_requested");
                     break;
                 }
 
                 if (type == MessageType::Goodbye) {
                     GoodbyeMessage goodbye;
                     static_cast<void>(decode_message(reader, goodbye));
-                    session->end_reason = "client_goodbye";
+                    session->end("client_goodbye");
                     break;
                 }
 
                 static_cast<void>(send_error(transport, Outcome::ProtocolViolation, "coordinator.unexpected_message",
                            to_string(type)));
-                session->end_reason = "unexpected_message";
+                session->end("unexpected_message");
                 break;
             }
         }
@@ -624,7 +704,10 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
         const Status fenced = engine_->fence_publisher(session->publisher, session->worker_boot,
                                                        "session_terminated");
         if (outcome_is_success(fenced.outcome()) || fenced.outcome() == Outcome::StaleWorkerBoot) {
-            session->fenced = true;
+            {
+                std::lock_guard<std::mutex> lock(session->mutex);
+                session->fenced = true;
+            }
             fenced_workers_.fetch_add(1);
         }
     }
@@ -635,16 +718,19 @@ void TopologyCoordinator::run_session(std::shared_ptr<Session> session) {
 }
 
 void TopologyCoordinator::stop() {
-    if (stop_.exchange(true)) {
-        running_.store(false);
-        return;
-    }
-    running_.store(false);
-    if (listener_ != nullptr) {
-        listener_->stop.store(true);
-        listener_->transport.request_stop();
-    }
+    std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
+    stop_locked();
+}
 
+void TopologyCoordinator::stop_locked() {
+    stop_.store(true);
+    running_.store(false);
+    listener_->stop.store(true);
+    listener_->transport.request_stop();
+    // Nobody adds a session once the accept thread has ended.
+    if (listener_->thread.joinable()) {
+        listener_->thread.join();
+    }
     std::vector<std::shared_ptr<Session>> sessions;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -654,26 +740,12 @@ void TopologyCoordinator::stop() {
         session->stop.store(true);
         session->transport.request_stop();
     }
-
-    if (listener_ != nullptr && listener_->thread.joinable()) {
-        listener_->thread.join();
-    }
-    const std::thread::id self = std::this_thread::get_id();
     for (const std::shared_ptr<Session>& session : sessions) {
-        if (!session->thread.joinable()) {
-            continue;
+        if (session->thread.joinable()) {
+            session->thread.join();
         }
-        if (session->thread.get_id() == self) {
-            // Defensive: a session thread must never join itself. This path is unreachable in
-            // the shipped design because stop() is only called from the owning thread, but the
-            // guard makes a self-join impossible rather than merely unlikely.
-            continue;
-        }
-        session->thread.join();
     }
-    if (listener_ != nullptr) {
-        listener_->transport.close();
-    }
+    listener_->transport.close();
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
         sessions_.clear();
